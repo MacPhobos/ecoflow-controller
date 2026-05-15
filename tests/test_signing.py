@@ -65,20 +65,42 @@ class TestFlattenParams:
 
 
 class TestBuildSigningString:
-    def test_sorts_params_alphabetically(self) -> None:
-        params = {"zebra": "1", "apple": "2", "mango": "3"}
-        out = build_signing_string(params, "AK", "111", 1)
-        # Expect apple, mango, zebra, then the trailing key=value triplet.
-        assert out == "apple=2&mango=3&zebra=1&accessKey=AK&nonce=111&timestamp=1"
+    def test_sorts_user_params_and_auth_keys_together_alphabetically(self) -> None:
+        # User params with keys both before and after the auth triple to
+        # prove genuine interleaving: alphabetical order is
+        # `aaa < accessKey < nonce < sn < timestamp < zzz`.
+        params = {"zzz": "3", "aaa": "1", "sn": "SN"}
+        out = build_signing_string(params, "AK", "N", 42)
+        assert out == "aaa=1&accessKey=AK&nonce=N&sn=SN&timestamp=42&zzz=3"
 
-    def test_appends_access_key_nonce_timestamp_in_fixed_order(self) -> None:
+    def test_empty_params_yields_auth_triple_in_alphabetical_order(self) -> None:
+        # accessKey < nonce < timestamp by ASCII, so this is also the order
+        # an older "append at the end" implementation produced. This test
+        # is intentionally identical to the old one so we know the empty
+        # case still works (which is why list_devices kept succeeding even
+        # while quota/all was broken).
         out = build_signing_string({}, "AK", "111", 999)
         assert out == "accessKey=AK&nonce=111&timestamp=999"
 
     def test_preserves_already_flattened_dotted_keys(self) -> None:
+        # Dotted keys (from nested dicts) still sort alphabetically with
+        # the auth triple. `a.b` and `a.c` come before `accessKey`
+        # alphabetically because '.' (0x2E) sorts before any letter.
         params = {"a.b": "1", "a.c": "2"}
         out = build_signing_string(params, "AK", "n", 1)
         assert out == "a.b=1&a.c=2&accessKey=AK&nonce=n&timestamp=1"
+
+    def test_rejects_user_param_named_access_key(self) -> None:
+        with pytest.raises(ValueError, match="accessKey"):
+            build_signing_string({"accessKey": "user-value"}, "AK", "N", 1)
+
+    def test_rejects_user_param_named_nonce(self) -> None:
+        with pytest.raises(ValueError, match="nonce"):
+            build_signing_string({"nonce": "user-value"}, "AK", "N", 1)
+
+    def test_rejects_user_param_named_timestamp(self) -> None:
+        with pytest.raises(ValueError, match="timestamp"):
+            build_signing_string({"timestamp": "user-value"}, "AK", "N", 1)
 
 
 # ---------------------------------------------------------------------------
@@ -88,11 +110,12 @@ class TestBuildSigningString:
 
 class TestComputeSignature:
     def test_known_input_produces_known_hex_digest(self) -> None:
-        # Hand-computed (and re-verified with hmac below).
+        # Hand-computed (and re-verified with hmac below). Canonical string
+        # has all keys (user params + auth triple) sorted alphabetically.
         signing_string = (
-            "page=1&sn=DELTA3PLUS-ABC&accessKey=AK_TEST_123&nonce=345678&timestamp=1700000000000"
+            "accessKey=AK_TEST_123&nonce=345678&page=1&sn=DELTA3PLUS-ABC&timestamp=1700000000000"
         )
-        expected = "78d3d97310a5c65fea009f9a87a56ae64f492afec8bac9048d1c7a36c955eddb"
+        expected = "d9d36312a5626c08055802b275508ee00612595b9099e0cc90c63a54e9b7ec10"
         assert compute_signature(signing_string, "SK_TEST_456") == expected
 
     def test_matches_python_stdlib_hmac(self) -> None:
@@ -151,8 +174,11 @@ class TestBuildSignedHeaders:
         assert headers["Content-Type"] == "application/json"
 
     def test_signature_matches_hand_computed_for_query_body(self) -> None:
-        # Body has multiple keys to confirm sort order matters and the
-        # final result is the same one we computed independently.
+        # Body has multiple keys to confirm the canonical string interleaves
+        # user params with the auth triple alphabetically. Hand-computed
+        # canonical string:
+        #   accessKey=AK_TEST_123&nonce=345678&page=1
+        #   &sn=DELTA3PLUS-ABC&timestamp=1700000000000
         headers = build_signed_headers(
             access_key="AK_TEST_123",
             secret_key="SK_TEST_456",
@@ -162,8 +188,34 @@ class TestBuildSignedHeaders:
             nonce="345678",
             timestamp_ms=1700000000000,
         )
-        expected = "78d3d97310a5c65fea009f9a87a56ae64f492afec8bac9048d1c7a36c955eddb"
+        expected = "d9d36312a5626c08055802b275508ee00612595b9099e0cc90c63a54e9b7ec10"
         assert headers["sign"] == expected
+
+    def test_signature_matches_hand_computed_for_sn_only(self) -> None:
+        # The case that broke against the real EcoFlow API. `sn` sorts
+        # between `nonce` and `timestamp` alphabetically, so the old
+        # "append auth triple at the end" implementation produced a
+        # different canonical string than the server expected. This test
+        # pins the correct behavior:
+        #   canonical = "accessKey=AK&nonce=N&sn=SN&timestamp=1700000000000"
+        # i.e. user params interleave with the auth triple alphabetically.
+        headers = build_signed_headers(
+            access_key="AK",
+            secret_key="SK",
+            method="GET",
+            path="/iot-open/sign/device/quota/all",
+            query={"sn": "SN"},
+            nonce="N",
+            timestamp_ms=1700000000000,
+        )
+        expected = "180eed0196f0830332e38aff82b6ccc04ad789447e21c8e40e4bdf6daa25d364"
+        assert headers["sign"] == expected
+        # Re-prove the canonical string by computing the signature directly
+        # against the exact bytes a developer would expect to see.
+        assert (
+            compute_signature("accessKey=AK&nonce=N&sn=SN&timestamp=1700000000000", "SK")
+            == expected
+        )
 
     def test_query_and_body_are_merged_with_body_winning(self) -> None:
         # Defensive choice; documented in signing.py's docstring.

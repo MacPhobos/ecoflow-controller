@@ -13,11 +13,21 @@ The signature is built from:
 
 1. The request parameters (query string for GET, JSON body for POST), flattened
    into ``dot.notation`` keys with array indices written as ``key[0]``.
-2. Those parameters sorted alphabetically by key and joined as
+2. ``accessKey``, ``nonce``, and ``timestamp`` are then merged *into* that
+   flattened parameter map.
+3. The merged map is sorted alphabetically by key (so e.g. ``accessKey``,
+   ``nonce``, ``sn``, ``timestamp`` interleave naturally) and joined as
    ``k1=v1&k2=v2&...`` *without* URL encoding.
-3. ``accessKey``, ``nonce``, ``timestamp`` appended at the end, in that order.
 4. HMAC-SHA256 of the resulting string using ``secret_key`` as the key,
    returned as a lowercase hex digest.
+
+Note: an earlier version of this module appended ``accessKey``/``nonce``/
+``timestamp`` after the sorted user params instead of merging them in. That
+worked for endpoints with no user params (``/iot-open/sign/device/list``)
+because the resulting string happened to be identical, but failed for any
+endpoint with parameters whose keys sort before/between the auth triple
+(e.g. ``/quota/all?sn=...``, where ``sn`` belongs between ``nonce`` and
+``timestamp``). The server rejected those requests with "signature is wrong".
 
 References
 ----------
@@ -98,6 +108,9 @@ def _flatten_into(out: dict[str, str], value: Any, prefix: str) -> None:
             out[prefix] = _stringify(value)
 
 
+_AUTH_KEYS = ("accessKey", "nonce", "timestamp")
+
+
 def build_signing_string(
     params: Mapping[str, str],
     access_key: str,
@@ -107,14 +120,28 @@ def build_signing_string(
     """Assemble the canonical string that is fed to HMAC-SHA256.
 
     ``params`` must already be flattened (see :func:`flatten_params`). We
-    sort by key in ASCII order, join as ``k=v`` with ``&`` separators, and
-    append ``accessKey``, ``nonce``, ``timestamp`` last in that order.
+    merge ``accessKey``, ``nonce``, and ``timestamp`` into the params map
+    and then sort the whole thing alphabetically by key. The result is
+    joined as ``k=v`` with ``&`` separators and *not* URL-encoded.
+
+    User-supplied params named ``accessKey``, ``nonce``, or ``timestamp``
+    would collide with the auth triple and silently corrupt the signature,
+    so we reject them up-front with a :class:`ValueError`. In normal use
+    this can't happen — the EcoFlow API has no documented endpoint that
+    takes such parameters — but the check makes the failure mode loud
+    rather than mysterious if it ever does.
     """
-    parts = [f"{k}={params[k]}" for k in sorted(params)]
-    parts.append(f"accessKey={access_key}")
-    parts.append(f"nonce={nonce}")
-    parts.append(f"timestamp={timestamp_ms}")
-    return "&".join(parts)
+    collisions = [k for k in _AUTH_KEYS if k in params]
+    if collisions:
+        raise ValueError(
+            "user-supplied params collide with EcoFlow auth headers: " + ", ".join(collisions)
+        )
+
+    merged: dict[str, str] = dict(params)
+    merged["accessKey"] = access_key
+    merged["nonce"] = nonce
+    merged["timestamp"] = str(timestamp_ms)
+    return "&".join(f"{k}={merged[k]}" for k in sorted(merged))
 
 
 def compute_signature(signing_string: str, secret_key: str) -> str:
