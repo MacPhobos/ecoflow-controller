@@ -98,12 +98,20 @@ class EcoFlowClient:
     def device_from_list_entry(entry: dict[str, Any]) -> EcoFlowDevice:
         """Defensively convert one raw device entry into an :class:`EcoFlowDevice`.
 
-        EcoFlow has shipped at least two key naming conventions over the
-        years (``sn``/``serialNumber``, ``productName``/``name``), so we
-        try both and keep the original payload around.
+        Real-world observation: the IoT Open API ``/device/list`` endpoint
+        returns mixed shapes depending on the device. A DELTA 3 Plus
+        currently returns just ``{"deviceName", "online", "sn"}``; a
+        RIVER 2 Pro on the same account returns
+        ``{"deviceName", "online", "productName", "sn"}``. Neither exposes
+        a ``model`` or ``productType`` field, so the model column in the
+        CLI table will legitimately be ``?`` until EcoFlow adds one or we
+        introduce an SN-prefix lookup (which is out of v1 scope).
+
+        Name resolution priority: ``productName`` > ``deviceName`` > ``name``.
         """
         sn = entry.get("sn") or entry.get("serialNumber") or ""
-        name = entry.get("productName") or entry.get("name")
+        name = entry.get("productName") or entry.get("deviceName") or entry.get("name")
+        # Neither key is in the live payloads, but try both for forward-compat.
         model = entry.get("model") or entry.get("productType")
         online_raw = entry.get("online")
         if isinstance(online_raw, bool):

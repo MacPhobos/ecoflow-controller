@@ -5,6 +5,11 @@ The expected signatures here were computed by hand using Python's built-in
 docstring at the top of ``signing.py`` for the algorithm. We pin every
 input (access key, secret key, nonce, timestamp) so the test is
 deterministic and any drift in our implementation will be caught.
+
+The verified scheme (matches the tolwi/hassio-ecoflow-cloud production
+reference): sort user params alphabetically, join with ``&``, then append
+``&accessKey=<AK>&nonce=<N>&timestamp=<TS>`` in that fixed order. The auth
+triple is NOT interleaved with user params alphabetically.
 """
 
 from __future__ import annotations
@@ -65,27 +70,24 @@ class TestFlattenParams:
 
 
 class TestBuildSigningString:
-    def test_sorts_user_params_and_auth_keys_together_alphabetically(self) -> None:
-        # User params with keys both before and after the auth triple to
-        # prove genuine interleaving: alphabetical order is
-        # `aaa < accessKey < nonce < sn < timestamp < zzz`.
+    def test_sorts_user_params_then_appends_auth_triple_in_fixed_order(self) -> None:
+        # User params get sorted alphabetically (`aaa < sn < zzz`) and then
+        # `accessKey`, `nonce`, `timestamp` are appended at the end in that
+        # exact order — even though alphabetically `accessKey` would come
+        # before `sn` and `zzz`. The user params and the auth triple are
+        # NOT interleaved.
         params = {"zzz": "3", "aaa": "1", "sn": "SN"}
         out = build_signing_string(params, "AK", "N", 42)
-        assert out == "aaa=1&accessKey=AK&nonce=N&sn=SN&timestamp=42&zzz=3"
+        assert out == "aaa=1&sn=SN&zzz=3&accessKey=AK&nonce=N&timestamp=42"
 
-    def test_empty_params_yields_auth_triple_in_alphabetical_order(self) -> None:
-        # accessKey < nonce < timestamp by ASCII, so this is also the order
-        # an older "append at the end" implementation produced. This test
-        # is intentionally identical to the old one so we know the empty
-        # case still works (which is why list_devices kept succeeding even
-        # while quota/all was broken).
+    def test_empty_params_yields_auth_triple_only(self) -> None:
+        # No user params -> the canonical string is just the auth triple.
         out = build_signing_string({}, "AK", "111", 999)
         assert out == "accessKey=AK&nonce=111&timestamp=999"
 
     def test_preserves_already_flattened_dotted_keys(self) -> None:
-        # Dotted keys (from nested dicts) still sort alphabetically with
-        # the auth triple. `a.b` and `a.c` come before `accessKey`
-        # alphabetically because '.' (0x2E) sorts before any letter.
+        # Dotted keys (from nested dicts) sort alphabetically among the
+        # user params, then the auth triple is appended.
         params = {"a.b": "1", "a.c": "2"}
         out = build_signing_string(params, "AK", "n", 1)
         assert out == "a.b=1&a.c=2&accessKey=AK&nonce=n&timestamp=1"
@@ -110,12 +112,12 @@ class TestBuildSigningString:
 
 class TestComputeSignature:
     def test_known_input_produces_known_hex_digest(self) -> None:
-        # Hand-computed (and re-verified with hmac below). Canonical string
-        # has all keys (user params + auth triple) sorted alphabetically.
+        # Hand-computed (and re-verified with hmac below). Canonical string:
+        # sorted user params, then auth triple appended last in fixed order.
         signing_string = (
-            "accessKey=AK_TEST_123&nonce=345678&page=1&sn=DELTA3PLUS-ABC&timestamp=1700000000000"
+            "page=1&sn=DELTA3PLUS-ABC&accessKey=AK_TEST_123&nonce=345678&timestamp=1700000000000"
         )
-        expected = "d9d36312a5626c08055802b275508ee00612595b9099e0cc90c63a54e9b7ec10"
+        expected = "78d3d97310a5c65fea009f9a87a56ae64f492afec8bac9048d1c7a36c955eddb"
         assert compute_signature(signing_string, "SK_TEST_456") == expected
 
     def test_matches_python_stdlib_hmac(self) -> None:
@@ -140,6 +142,9 @@ class TestComputeSignature:
 
 class TestBuildSignedHeaders:
     def test_returns_required_header_set(self) -> None:
+        # We deliberately do NOT send Content-Type on GET — the tolwi
+        # reference implementation omits it, and it's not part of the
+        # signature anyway.
         headers = build_signed_headers(
             access_key="AK_TEST_123",
             secret_key="SK_TEST_456",
@@ -148,16 +153,10 @@ class TestBuildSignedHeaders:
             nonce="000001",
             timestamp_ms=1700000000000,
         )
-        # Every header the EcoFlow API examines must be present.
-        assert headers.keys() == {
-            "accessKey",
-            "nonce",
-            "timestamp",
-            "sign",
-            "Content-Type",
-        }
+        assert headers.keys() == {"accessKey", "nonce", "timestamp", "sign"}
 
     def test_signature_matches_hand_computed_for_empty_params(self) -> None:
+        # No user params, so canonical string is just the auth triple.
         headers = build_signed_headers(
             access_key="AK_TEST_123",
             secret_key="SK_TEST_456",
@@ -171,14 +170,13 @@ class TestBuildSignedHeaders:
         assert headers["accessKey"] == "AK_TEST_123"
         assert headers["nonce"] == "000001"
         assert headers["timestamp"] == "1700000000000"
-        assert headers["Content-Type"] == "application/json"
 
     def test_signature_matches_hand_computed_for_query_body(self) -> None:
-        # Body has multiple keys to confirm the canonical string interleaves
-        # user params with the auth triple alphabetically. Hand-computed
-        # canonical string:
-        #   accessKey=AK_TEST_123&nonce=345678&page=1
-        #   &sn=DELTA3PLUS-ABC&timestamp=1700000000000
+        # User params sort alphabetically (page < sn) and then the auth
+        # triple appends last in fixed order.
+        # Canonical:
+        #   page=1&sn=DELTA3PLUS-ABC&accessKey=AK_TEST_123
+        #   &nonce=345678&timestamp=1700000000000
         headers = build_signed_headers(
             access_key="AK_TEST_123",
             secret_key="SK_TEST_456",
@@ -188,32 +186,31 @@ class TestBuildSignedHeaders:
             nonce="345678",
             timestamp_ms=1700000000000,
         )
-        expected = "d9d36312a5626c08055802b275508ee00612595b9099e0cc90c63a54e9b7ec10"
+        expected = "78d3d97310a5c65fea009f9a87a56ae64f492afec8bac9048d1c7a36c955eddb"
         assert headers["sign"] == expected
 
     def test_signature_matches_hand_computed_for_sn_only(self) -> None:
-        # The case that broke against the real EcoFlow API. `sn` sorts
-        # between `nonce` and `timestamp` alphabetically, so the old
-        # "append auth triple at the end" implementation produced a
-        # different canonical string than the server expected. This test
-        # pins the correct behavior:
-        #   canonical = "accessKey=AK&nonce=N&sn=SN&timestamp=1700000000000"
-        # i.e. user params interleave with the auth triple alphabetically.
+        # The real-API case that needs to work: GET /quota/all?sn=...
+        # Canonical:
+        #   sn=P351ZAH4PGCJ0425&accessKey=AK_X&nonce=N_X&timestamp=1700000000000
+        # i.e. the user param comes first, then auth triple appended last.
         headers = build_signed_headers(
-            access_key="AK",
-            secret_key="SK",
+            access_key="AK_X",
+            secret_key="SK_X",
             method="GET",
             path="/iot-open/sign/device/quota/all",
-            query={"sn": "SN"},
-            nonce="N",
+            query={"sn": "P351ZAH4PGCJ0425"},
+            nonce="N_X",
             timestamp_ms=1700000000000,
         )
-        expected = "180eed0196f0830332e38aff82b6ccc04ad789447e21c8e40e4bdf6daa25d364"
+        expected = "89cd211da300debbde84fef6ee4c0e2f2515e70963880e3100becb0bf18a5645"
         assert headers["sign"] == expected
-        # Re-prove the canonical string by computing the signature directly
-        # against the exact bytes a developer would expect to see.
+        # Re-prove the exact canonical bytes a developer would expect to see.
         assert (
-            compute_signature("accessKey=AK&nonce=N&sn=SN&timestamp=1700000000000", "SK")
+            compute_signature(
+                "sn=P351ZAH4PGCJ0425&accessKey=AK_X&nonce=N_X&timestamp=1700000000000",
+                "SK_X",
+            )
             == expected
         )
 

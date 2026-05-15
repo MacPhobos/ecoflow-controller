@@ -3,44 +3,65 @@
 Background
 ----------
 The EcoFlow IoT Open API authenticates requests with a per-request HMAC
-signature. Each request carries three headers in addition to ``sign``:
+signature. Each request carries three auth headers plus ``sign``:
 
-* ``accessKey`` — your developer access key.
-* ``nonce``    — a random per-request string (6 digits is the typical example).
+* ``accessKey``  — your developer access key.
+* ``nonce``     — a random per-request string (5-7 digit number in practice).
 * ``timestamp`` — current Unix time in milliseconds.
 
-The signature is built from:
+Verified scheme (matches the tolwi/hassio-ecoflow-cloud reference
+implementation linked below, which is in active production use):
 
-1. The request parameters (query string for GET, JSON body for POST), flattened
-   into ``dot.notation`` keys with array indices written as ``key[0]``.
-2. ``accessKey``, ``nonce``, and ``timestamp`` are then merged *into* that
-   flattened parameter map.
-3. The merged map is sorted alphabetically by key (so e.g. ``accessKey``,
-   ``nonce``, ``sn``, ``timestamp`` interleave naturally) and joined as
+1. User-supplied parameters (query string for GET, JSON body for POST) are
+   flattened to dotted-key form: nested dicts become ``a.b.c``, lists become
+   ``items[0]``, ``items[1]``, etc. Per EcoFlow's docs the example shape is
+   ``deviceInfo.id=1&deviceList[0].id=1&ids[0]=1&name=demo1``.
+2. The flattened user params are sorted alphabetically by key and joined as
    ``k1=v1&k2=v2&...`` *without* URL encoding.
+3. The three auth fields ``accessKey``, ``nonce``, ``timestamp`` are then
+   appended **at the end, in that fixed order**, separated by ``&``. They
+   are *not* sorted alphabetically with the user params.
 4. HMAC-SHA256 of the resulting string using ``secret_key`` as the key,
-   returned as a lowercase hex digest.
+   lowercase hex digest. That hex digest is sent in the ``sign`` header.
 
-Note: an earlier version of this module appended ``accessKey``/``nonce``/
-``timestamp`` after the sorted user params instead of merging them in. That
-worked for endpoints with no user params (``/iot-open/sign/device/list``)
-because the resulting string happened to be identical, but failed for any
-endpoint with parameters whose keys sort before/between the auth triple
-(e.g. ``/quota/all?sn=...``, where ``sn`` belongs between ``nonce`` and
-``timestamp``). The server rejected those requests with "signature is wrong".
+So for the ``/iot-open/sign/device/quota/all?sn=XYZ`` endpoint, the
+canonical string is::
+
+    sn=XYZ&accessKey=<AK>&nonce=<N>&timestamp=<TS>
+
+And for the ``/iot-open/sign/device/list`` endpoint (no user params)::
+
+    accessKey=<AK>&nonce=<N>&timestamp=<TS>
+
+The previous round of this code attempted to merge the auth triple into
+the params dict and sort everything together alphabetically. That produces
+the *same* string for the empty-params case (because alphabetically
+``accessKey < nonce < timestamp``), but a different one for any endpoint
+with extra parameters — which is why ``device/list`` kept working through
+both schemes while ``quota/all?sn=...`` was rejected with "signature is
+wrong". The current code matches the verified reference.
 
 References
 ----------
-* https://developer.ecoflow.com — IoT Open API developer portal (global).
-* https://developer-eu.ecoflow.com — EU portal (same scheme).
+* tolwi/hassio-ecoflow-cloud (production-verified Python reference):
+  https://github.com/tolwi/hassio-ecoflow-cloud/blob/main/custom_components/ecoflow_cloud/api/public_api.py
+* EcoFlow IoT Open API developer portals (JS-rendered, no plain-text spec
+  to cite, but the prose matches the scheme above):
+  https://developer.ecoflow.com / https://developer-eu.ecoflow.com
 
-TODO
-----
-The exact handling of edge cases — booleans, ``None``, deeply nested arrays,
-unicode keys — is not nailed down in the public docs. We make defensive
-choices below (``None`` -> empty string, ``True`` -> ``"true"``) but these
-should be re-verified against a known-good official example. See the
-deliberately-skipped test in ``tests/test_signing.py`` for the placeholder.
+Edge cases the docs don't formally specify
+------------------------------------------
+We choose conservative behavior (and the test suite pins each choice):
+
+* ``None`` value -> empty string ("").
+* ``True``/``False`` -> ``"true"``/``"false"``.
+* User parameter keys that collide with the auth triple
+  (``accessKey``/``nonce``/``timestamp``) are rejected with ``ValueError``
+  because they would silently corrupt the signature.
+
+These should be re-verified if EcoFlow ever ships a formal spec or worked
+example we can pin against. See the deliberately-skipped placeholder test
+in ``tests/test_signing.py``.
 """
 
 from __future__ import annotations
@@ -120,16 +141,14 @@ def build_signing_string(
     """Assemble the canonical string that is fed to HMAC-SHA256.
 
     ``params`` must already be flattened (see :func:`flatten_params`). We
-    merge ``accessKey``, ``nonce``, and ``timestamp`` into the params map
-    and then sort the whole thing alphabetically by key. The result is
-    joined as ``k=v`` with ``&`` separators and *not* URL-encoded.
+    sort the user params by key (ASCII order) and join them as
+    ``k=v&k=v&...`` with no URL encoding, then append the auth triple
+    ``&accessKey=<ak>&nonce=<n>&timestamp=<t>`` in that fixed order.
 
     User-supplied params named ``accessKey``, ``nonce``, or ``timestamp``
-    would collide with the auth triple and silently corrupt the signature,
-    so we reject them up-front with a :class:`ValueError`. In normal use
-    this can't happen — the EcoFlow API has no documented endpoint that
-    takes such parameters — but the check makes the failure mode loud
-    rather than mysterious if it ever does.
+    would corrupt the signature and are rejected with :class:`ValueError`.
+    The EcoFlow API has no documented endpoint that takes such params,
+    so this is purely a guard against silent misuse.
     """
     collisions = [k for k in _AUTH_KEYS if k in params]
     if collisions:
@@ -137,11 +156,11 @@ def build_signing_string(
             "user-supplied params collide with EcoFlow auth headers: " + ", ".join(collisions)
         )
 
-    merged: dict[str, str] = dict(params)
-    merged["accessKey"] = access_key
-    merged["nonce"] = nonce
-    merged["timestamp"] = str(timestamp_ms)
-    return "&".join(f"{k}={merged[k]}" for k in sorted(merged))
+    sorted_params = "&".join(f"{k}={params[k]}" for k in sorted(params))
+    auth = f"accessKey={access_key}&nonce={nonce}&timestamp={timestamp_ms}"
+    if sorted_params:
+        return f"{sorted_params}&{auth}"
+    return auth
 
 
 def compute_signature(signing_string: str, secret_key: str) -> str:
@@ -216,10 +235,13 @@ def build_signed_headers(
     signing_string = build_signing_string(flat, access_key, nonce, timestamp_ms)
     signature = compute_signature(signing_string, secret_key)
 
+    # NOTE: we deliberately do *not* include Content-Type here. The tolwi
+    # reference implementation omits it on GET, and including it on GET
+    # was not observed to matter for list_devices, but we match the
+    # reference to keep the live request bytes identical.
     return {
         "accessKey": access_key,
         "nonce": nonce,
         "timestamp": str(timestamp_ms),
         "sign": signature,
-        "Content-Type": "application/json",
     }
