@@ -1,0 +1,227 @@
+# ecoflow-delta-monitor
+
+A small, read-only telemetry collector for the **EcoFlow DELTA 3 Plus** that
+talks to the official EcoFlow IoT Open API. It exists to **prove API access,
+discover the response shape for your specific firmware, normalize a useful
+handful of metrics, and (optionally) persist readings to SQLite for later
+analysis.**
+
+It is intentionally not:
+
+- A dashboard.
+- A control plane. There are no commands that change device state.
+- A Home Assistant / ioBroker / MQTT bridge.
+- A general "EcoFlow SDK".
+
+## Purpose
+
+EcoFlow's device JSON varies across firmware versions and models, and the public
+docs lag behind reality. The fastest way to build anything on top of the API is
+to:
+
+1. Confirm credentials work.
+2. Save a raw response.
+3. Look at the actual keys.
+4. Map them into something sane.
+
+This tool automates exactly that loop.
+
+## Scope
+
+v1 is read-only:
+
+- List devices on the account.
+- Fetch the "quota all" payload for a specific serial number.
+- Normalize a small set of fields (battery %, input/output watts, solar/grid
+  input watts, AC/DC output enabled).
+- Persist normalized readings to SQLite.
+- Save raw API responses to `samples/` for inspection.
+
+## Non-goals
+
+- No control commands (no `setAcOutput`, `setChargeLimit`, etc.).
+- No web UI or HTTP server.
+- No streaming/realtime feed (MQTT is not used).
+- No Home Assistant or ioBroker integration.
+- No multi-account / multi-tenant abstraction.
+
+## Requirements
+
+- Python **3.12+** (3.13 is pinned via `.tool-versions`).
+- [`uv`](https://docs.astral.sh/uv/) for environment + dependency management.
+- An EcoFlow developer account with API access (see below).
+
+## Setup
+
+```bash
+# Install all runtime + dev dependencies into .venv
+uv sync
+
+# Create your local config file
+cp .env.example .env
+# then edit .env and paste your real keys
+```
+
+`uv run` automatically uses the project venv, so you do **not** need to
+activate it.
+
+## Getting EcoFlow API credentials
+
+EcoFlow exposes a developer platform that issues an `accessKey` /
+`secretKey` pair for HMAC-signed requests:
+
+- Global: <https://developer.ecoflow.com>
+- EU: <https://developer-eu.ecoflow.com>
+
+Sign in with the same account that owns your DELTA 3 Plus, request API access
+if your account doesn't already have it, and copy the access key + secret key
+into `.env`. The secret key is shown **once** — store it securely.
+
+Your DELTA 3 Plus must already be paired with the EcoFlow app on this account;
+the API only sees devices that the account owns.
+
+## Commands
+
+All commands run via `uv run ecoflow ...`. They share a single `Settings`
+object loaded from environment variables and `.env`.
+
+### `devices`
+
+List devices visible to your account and save the raw API response.
+
+```bash
+uv run ecoflow devices
+```
+
+Output: a table of `(name, serial, model, online)` plus
+`samples/devices-<UTC-timestamp>.json` for further inspection.
+
+### `status`
+
+Fetch the full device quota (the "all variables" payload) for one DELTA 3 Plus
+and normalize the small set of fields this tool understands.
+
+```bash
+uv run ecoflow status --device-sn YOUR-DELTA-SN
+# or, if ECOFLOW_DEFAULT_DEVICE_SN is set in .env:
+uv run ecoflow status
+```
+
+Output: a `rich` panel with each normalized field. Missing fields show as
+`n/a` and a warning at the bottom lists which normalized fields were not
+found — that is your cue to inspect the saved sample and update the
+candidate paths in `src/ecoflow_delta/models.py`.
+
+The raw JSON is saved to `samples/status-<sn>-<UTC-timestamp>.json`.
+
+### `capture-raw`
+
+Save both the device-list response and the quota-all response without trying
+to normalize anything. Use this when you want to inspect the actual JSON
+shape your firmware returns.
+
+```bash
+uv run ecoflow capture-raw --device-sn YOUR-DELTA-SN
+```
+
+### `poll`
+
+Periodically poll the device, normalize, and insert into SQLite (if the
+database file exists — run `init-db` once first). Prints a compact one-line
+summary per tick and exits cleanly on Ctrl+C.
+
+```bash
+uv run ecoflow init-db
+uv run ecoflow poll --device-sn YOUR-DELTA-SN --interval 30
+```
+
+Interval must be at least 15 seconds to avoid hammering the API.
+
+### `init-db`
+
+Create the SQLite schema at `ECOFLOW_DB_PATH` (default `data/ecoflow.sqlite3`).
+Idempotent.
+
+```bash
+uv run ecoflow init-db
+```
+
+## Field normalization notes
+
+The DELTA 3 Plus, like most EcoFlow devices, returns a deeply nested and
+firmware-dependent JSON payload. Different firmwares put the same logical
+value (e.g. "battery state of charge") under different keys — `soc`,
+`bmsMaster.soc`, `data.params.soc`, etc.
+
+`src/ecoflow_delta/models.py` defines a list of candidate dotted paths per
+normalized field. `normalize_status()` walks the candidates in order and
+keeps the first non-`None`, coerce-able value it finds.
+
+**Discovery workflow:**
+
+1. `uv run ecoflow capture-raw --device-sn YOUR-SN`
+2. Open `samples/status-YOUR-SN-*.json` and find the keys you care about.
+3. Add new dotted paths to the relevant `CANDIDATE_PATHS` entry in
+   `src/ecoflow_delta/models.py`.
+4. `uv run pytest -k test_normalize_status` to confirm.
+5. `uv run ecoflow status` — fewer fields should be `n/a`.
+
+## Troubleshooting
+
+**`EcoFlowConfigError: missing credentials`**
+Your `.env` is empty or `ECOFLOW_ACCESS_KEY` / `ECOFLOW_SECRET_KEY` are not
+set. Re-copy `.env.example` and fill them in.
+
+**`EcoFlowAuthError: 401` or `403`**
+The signing string is wrong, the timestamp is too far from the EcoFlow
+server's clock, or the keys are wrong. Check the system clock is reasonable,
+then regenerate the keys at developer.ecoflow.com.
+
+**`EcoFlowAPIError: code=...`**
+The API returned a non-zero `code`. The message usually says why. Common
+causes: device serial doesn't belong to the account, device offline, rate
+limit exceeded.
+
+**`status` reports many `n/a` fields**
+Expected on first run. Use `capture-raw`, look at the JSON, and update the
+candidate paths in `models.py`. The current candidates are educated guesses,
+not authoritative.
+
+**`sqlite3.OperationalError: database is locked`**
+Another process is writing to the same file. Stop other `poll` instances
+and retry.
+
+## Security warnings
+
+- **Do not commit `.env`.** It is in `.gitignore`. The access key alone is
+  not enough to control your device, but combined with the secret key it
+  authenticates the API as you.
+- **Do not commit `samples/*.json`.** They may contain your device serial
+  number, account-internal IDs, and firmware version. They are gitignored
+  by default; inspect manually before sharing.
+- **Do not paste keys into chat tools / screenshots / issue trackers.**
+  Rotate keys at developer.ecoflow.com if exposed.
+
+## Development
+
+```bash
+# Run tests with coverage
+uv run pytest -v
+
+# Lint
+uv run ruff check .
+
+# Format
+uv run ruff format .
+
+# Type check
+uv run pyright src tests
+
+# Explore the CLI
+uv run ecoflow --help
+```
+
+The signing implementation in `src/ecoflow_delta/signing.py` is based on the
+behavior documented by EcoFlow's IoT Open API developer platform. Treat it as
+a starting point — re-verify against the current official docs and test
+against a real account before depending on it for anything important.

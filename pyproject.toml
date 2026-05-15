@@ -1,0 +1,121 @@
+[project]
+name = "ecoflow-delta"
+version = "0.1.0"
+description = "Read-only telemetry collector for the EcoFlow DELTA 3 Plus via the IoT Open API"
+readme = "README.md"
+authors = [
+    { name = "mac", email = "mac@phobos.ca" },
+]
+requires-python = ">=3.12"
+license = { text = "MIT" }
+keywords = ["ecoflow", "delta", "telemetry", "iot", "cli"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Monitoring",
+]
+dependencies = [
+    "httpx>=0.27,<1.0",
+    "pydantic>=2.7,<3.0",
+    "pydantic-settings>=2.3,<3.0",
+    "typer>=0.12,<1.0",
+    "rich>=13.7,<15.0",
+    "python-dotenv>=1.0,<2.0",
+]
+
+[project.scripts]
+ecoflow = "ecoflow_delta.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/phobos/ecoflow-controller"
+Repository = "https://github.com/phobos/ecoflow-controller"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.2,<9.0",
+    "pytest-cov>=5.0,<7.0",
+    "ruff>=0.6,<1.0",
+    "pyright>=1.1.370,<2.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.9.17,<0.10.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "ecoflow_delta"
+module-root = "src"
+
+# ---------------------------------------------------------------------------
+# Ruff — lint + format
+# ---------------------------------------------------------------------------
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "UP",  # pyupgrade
+    "SIM", # flake8-simplify
+    "C4",  # flake8-comprehensions
+    "RUF", # ruff-specific
+]
+ignore = [
+    "E501",  # line length handled by formatter
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]  # allow asserts
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
+
+# ---------------------------------------------------------------------------
+# Pyright — type checking
+# ---------------------------------------------------------------------------
+# NOTE: Using `basic` instead of `strict` because pydantic-settings and
+# pydantic v2 emit some genuinely useful but verbose strict-mode warnings
+# (e.g., partially unknown types from third-party stubs). Basic mode
+# catches the bugs that matter without drowning us in noise. Upgrade
+# to strict once the codebase grows enough to justify the diff burden.
+[tool.pyright]
+include = ["src", "tests"]
+exclude = ["**/__pycache__", ".venv", "data", "samples"]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
+reportMissingImports = "error"
+reportMissingTypeStubs = false
+reportUnusedImport = "warning"
+reportUnusedVariable = "warning"
+reportGeneralTypeIssues = "error"
+
+# ---------------------------------------------------------------------------
+# Pytest
+# ---------------------------------------------------------------------------
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+]
+filterwarnings = [
+    "error",
+    "ignore::DeprecationWarning:pydantic.*",
+]

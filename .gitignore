@@ -1,0 +1,47 @@
+/.claude/
+/.claude-mpm/
+/.idea/
+
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+
+# Python build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+
+# Coverage
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Local databases — may contain device identifiers
+data/*.sqlite3
+data/*.sqlite3-journal
+data/*.db
+data/*.db-journal
+
+# Raw API samples — may contain serial numbers, account IDs, or
+# other identifying information from the EcoFlow developer API.
+# Inspect manually before sharing.
+samples/*.json
+
+# OS junk
+.DS_Store
+Thumbs.db
