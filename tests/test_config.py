@@ -105,3 +105,77 @@ class TestRequireCredentials:
         settings = _settings_no_env_file()
         with pytest.raises(EcoFlowConfigError):
             settings.require_credentials()
+
+
+class TestMqttSettings:
+    """Tests for the consumer-app email/password fields used by the MQTT path."""
+
+    def test_loads_mqtt_credentials_from_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("ECOFLOW_EMAIL", "user@example.com")
+        monkeypatch.setenv("ECOFLOW_PASSWORD", "hunter2")
+        settings = _settings_no_env_file()
+        assert settings.email == "user@example.com"
+        assert settings.password is not None
+        assert settings.password.get_secret_value() == "hunter2"
+
+    def test_defaults_to_none_when_unset(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("ECOFLOW_EMAIL", raising=False)
+        monkeypatch.delenv("ECOFLOW_PASSWORD", raising=False)
+        settings = _settings_no_env_file()
+        assert settings.email is None
+        assert settings.password is None
+
+    def test_password_does_not_leak_in_repr(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Same SecretStr contract we apply to the developer secret key —
+        # mobile-app passwords shouldn't appear in logs either.
+        monkeypatch.setenv("ECOFLOW_EMAIL", "user@example.com")
+        monkeypatch.setenv("ECOFLOW_PASSWORD", "MY_REAL_PASSWORD_PLAINTEXT")
+        settings = _settings_no_env_file()
+        assert "MY_REAL_PASSWORD_PLAINTEXT" not in repr(settings)
+        assert "MY_REAL_PASSWORD_PLAINTEXT" not in str(settings.model_dump())
+
+    def test_require_mqtt_credentials_returns_pair_when_set(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("ECOFLOW_EMAIL", "u@x.com")
+        monkeypatch.setenv("ECOFLOW_PASSWORD", "pw1234")
+        settings = _settings_no_env_file()
+        email, pw = settings.require_mqtt_credentials()
+        assert email == "u@x.com"
+        assert pw == "pw1234"
+
+    def test_require_mqtt_credentials_raises_when_email_missing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("ECOFLOW_EMAIL", raising=False)
+        monkeypatch.setenv("ECOFLOW_PASSWORD", "pw")
+        settings = _settings_no_env_file()
+        with pytest.raises(EcoFlowConfigError) as exc_info:
+            settings.require_mqtt_credentials()
+        # Error message must name the env vars the user actually has to
+        # set, not the Python attribute names.
+        assert "ECOFLOW_EMAIL" in str(exc_info.value)
+        assert "ECOFLOW_PASSWORD" in str(exc_info.value)
+
+    def test_require_mqtt_credentials_raises_when_password_missing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("ECOFLOW_EMAIL", "u@x.com")
+        monkeypatch.delenv("ECOFLOW_PASSWORD", raising=False)
+        settings = _settings_no_env_file()
+        with pytest.raises(EcoFlowConfigError):
+            settings.require_mqtt_credentials()
+
+    def test_rest_and_mqtt_creds_independent(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The two auth realms are independent — having one set must not
+        # accidentally satisfy the other's `require_*` check.
+        monkeypatch.setenv("ECOFLOW_ACCESS_KEY", "AK")
+        monkeypatch.setenv("ECOFLOW_SECRET_KEY", "SK")
+        monkeypatch.delenv("ECOFLOW_EMAIL", raising=False)
+        monkeypatch.delenv("ECOFLOW_PASSWORD", raising=False)
+        settings = _settings_no_env_file()
+        # REST is fine
+        assert settings.require_credentials() == ("AK", "SK")
+        # MQTT is not
+        with pytest.raises(EcoFlowConfigError):
+            settings.require_mqtt_credentials()
