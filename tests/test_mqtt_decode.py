@@ -11,11 +11,13 @@ adapter, so any drift between our schema and theirs will surface here.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, cast
 
 from ecoflow_delta.mqtt_decode import (
     DecodedMessage,
     _apply_mv_to_v,
     decode_envelope,
+    encode_latest_quotas_request,
 )
 
 _FIXTURE_PATH = Path(__file__).parent / "fixtures" / "delta3plus_quota_sample.bin"
@@ -205,3 +207,81 @@ class TestApplyMvToV:
         fields = {"bms_min_cell_vol": "oops"}
         _apply_mv_to_v(fields, frozenset({"bms_min_cell_vol"}))
         assert fields["bms_min_cell_vol"] == "oops"
+
+
+class TestEncodeLatestQuotasRequest:
+    """Round-trip tests for the active-request encoder.
+
+    The encoded bytes must be a parseable HeaderMessage with exactly one
+    Header whose four fields match the upstream JS adapter
+    (`foxthefox/ioBroker.ecoflow-mqtt`, lib/dict_data/ef_delta3plus_data.js,
+    `prepareProtoCmd` → `state === 'latestQuotas'`). No cmd_func, no cmd_id,
+    no pdata — that's the contract that triggers the cloud to push a full
+    state snapshot back on the matching `/get_reply` topic.
+    """
+
+    def _parse(self, payload: bytes) -> Any:
+        # Lazy import + cast: pyright excludes the generated module.
+        from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
+
+        envelope_pb2: Any = cast(Any, _envelope_pb2)
+        env = envelope_pb2.HeaderMessage()
+        env.ParseFromString(payload)
+        return env
+
+    def test_encodes_to_single_header_envelope(self) -> None:
+        payload = encode_latest_quotas_request(seq=12345)
+        env = self._parse(payload)
+        assert len(env.header) == 1
+
+    def test_header_has_required_upstream_fields(self) -> None:
+        payload = encode_latest_quotas_request(seq=12345)
+        header = self._parse(payload).header[0]
+
+        # The four values that are non-negotiable per upstream.
+        assert header.src == 32
+        assert header.dest == 32
+        assert header.seq == 12345
+        # `from` is a Python keyword; access via getattr.
+        assert getattr(header, "from") == "ios"
+
+    def test_header_omits_cmd_routing_fields(self) -> None:
+        # cmd_func / cmd_id / pdata MUST be absent. Including them would
+        # turn the message into a "set this property" command instead of
+        # a "give me a state snapshot" request, which is dangerous —
+        # we'd be telling the device to do something rather than telling
+        # the cloud to talk.
+        payload = encode_latest_quotas_request(seq=1)
+        header = self._parse(payload).header[0]
+        assert not header.HasField("cmd_func")
+        assert not header.HasField("cmd_id")
+        assert not header.HasField("pdata")
+
+    def test_default_seq_is_now_milliseconds(self) -> None:
+        # Without an explicit seq, the encoder should derive one from
+        # the wall clock (matching upstream's `Date.now()`). We don't
+        # pin the exact value — just confirm it's positive and roughly
+        # consistent with "now ms masked to 31 bits".
+        payload = encode_latest_quotas_request()
+        header = self._parse(payload).header[0]
+        assert header.seq > 0
+        assert header.seq <= 0x7FFFFFFF  # 31-bit positive int
+
+    def test_large_seq_is_masked_to_int32(self) -> None:
+        # `Date.now()` produces ~1.7e12 in JS, which protobufjs truncates
+        # silently. Python's protobuf raises on int32 overflow, so the
+        # encoder masks explicitly. Confirm a future caller passing a
+        # raw ms timestamp doesn't get a ValueError.
+        huge = 1_700_000_000_000  # 13-digit ms timestamp
+        payload = encode_latest_quotas_request(seq=huge)
+        header = self._parse(payload).header[0]
+        assert header.seq == (huge & 0x7FFFFFFF)
+        assert header.seq > 0
+
+    def test_decode_envelope_accepts_our_encoded_request(self) -> None:
+        # The envelope our encoder produces must round-trip through the
+        # decoder without raising. The decoder returns [] because the
+        # header has no cmd_func/cmd_id (so no routing happens), but the
+        # envelope-parse step must succeed.
+        payload = encode_latest_quotas_request(seq=42)
+        assert decode_envelope(payload) == []

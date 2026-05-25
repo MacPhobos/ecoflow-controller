@@ -41,6 +41,7 @@ silently.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -106,6 +107,69 @@ class DecodedMessage:
     seq: int | None = None
     src: int | None = None
     device_sn: str | None = None
+
+
+# Constants for the `latestQuotas` request envelope. These values come
+# directly from upstream — see ``lib/dict_data/ef_delta3plus_data.js`` in
+# foxthefox/ioBroker.ecoflow-mqtt at the pinned commit (function
+# ``prepareProtoCmd``, the ``state === 'latestQuotas'`` branch). The
+# upstream payload is:
+#
+#     muster = { header: { src: 32, dest: 32, seq: Date.now(), from: 'ios' } }
+#
+# encoded against the ``setMessage`` proto. ``setMessage`` is structurally
+# identical to our ``HeaderMessage`` for the single-header case (proto3
+# ``repeated`` and ``optional`` use the same wire encoding for a single
+# occurrence at the same tag), so encoding a one-element ``HeaderMessage``
+# produces byte-identical output to upstream.
+#
+# Critically: no ``cmd_func``, no ``cmd_id``, no ``pdata``. The broker
+# treats this lone four-field header as a "send me your full snapshot"
+# request and replies on ``/app/<userId>/<SN>/thing/property/get_reply``.
+_LATEST_QUOTAS_SRC = 32
+_LATEST_QUOTAS_DEST = 32
+_LATEST_QUOTAS_FROM = "ios"
+
+
+def encode_latest_quotas_request(seq: int | None = None) -> bytes:
+    """Build the wire bytes for a DELTA 3 Plus ``latestQuotas`` request.
+
+    The returned bytes are a protobuf-serialized :class:`HeaderMessage`
+    containing exactly one :class:`Header` with ``src=32, dest=32,
+    seq=<now_ms>, from='ios'``. Publishing these bytes on the device's
+    ``/app/<userId>/<SN>/thing/property/get`` topic causes the EcoFlow
+    cloud to push a full state snapshot back on the matching
+    ``/get_reply`` topic.
+
+    Parameters
+    ----------
+    seq:
+        Sequence number. Defaults to the current time in milliseconds
+        (matching the upstream ``Date.now()`` convention). Pass a fixed
+        value in tests so the encoding is deterministic.
+
+    Returns
+    -------
+    bytes
+        Wire-format bytes ready to publish.
+    """
+    if seq is None:
+        seq = int(time.time() * 1000)
+    # `seq` is an int32 on the wire. Upstream uses ``Date.now()`` (a 13-digit
+    # ms timestamp) and relies on protobufjs to truncate; Python's protobuf
+    # raises on overflow, so we mask explicitly. Masking to 31 bits keeps
+    # the value positive (avoids sign-extension surprises on the broker).
+    seq = seq & 0x7FFFFFFF
+
+    envelope = envelope_pb2.HeaderMessage()
+    header = envelope.header.add()
+    header.src = _LATEST_QUOTAS_SRC
+    header.dest = _LATEST_QUOTAS_DEST
+    header.seq = seq
+    # Field name in our .proto is `from` (the upstream JS string is also
+    # `'from'`); protobuf maps that to a Python attribute identically.
+    setattr(header, "from", _LATEST_QUOTAS_FROM)
+    return envelope.SerializeToString()
 
 
 def decode_envelope(payload: bytes) -> list[DecodedMessage]:
