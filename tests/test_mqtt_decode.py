@@ -129,16 +129,17 @@ class TestDecodeEnvelopeMalformed:
             decode_envelope(b"\xff\xff\xff\xff\xff")
 
 
-class TestUnknownCommandSkipped:
-    """Unknown (cmd_func, cmd_id) tuples must be skipped silently.
+class TestUnroutableHeadersSurfaced:
+    """Unknown (cmd_func, cmd_id) tuples must surface as UnroutableHeader.
 
-    We synthesize a header with cmd_func=999 / cmd_id=999 (well outside
-    the routing table) and verify it doesn't appear in the decoded list
-    *and* doesn't raise. Future firmware will inevitably ship new sub-
-    messages we don't recognize; this test pins the "tolerant" contract.
+    Previously these were silently skipped. We changed the contract so
+    the timeout-diagnostic path can distinguish "broker is silent" from
+    "broker is acking with payload-free headers because the device is
+    idle cloud-side" — and so --debug can render the populated header
+    fields. See :meth:`DecodedMessage.is_cloud_ack`.
     """
 
-    def test_unknown_routed_message_is_skipped(self) -> None:
+    def test_unknown_routed_message_surfaces_as_unroutable(self) -> None:
         from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
 
         envelope_pb2: Any = cast(Any, _envelope_pb2)
@@ -151,12 +152,76 @@ class TestUnknownCommandSkipped:
 
         payload = env.SerializeToString()
         decoded = decode_envelope(payload)
-        assert decoded == []
+        assert len(decoded) == 1
+        assert decoded[0].type_name == "UnroutableHeader"
+        assert decoded[0].cmd_func == 999
+        assert decoded[0].cmd_id == 999
+        assert decoded[0].seq == 12345
+        # cmd_func=999, cmd_id=999 is NOT the cloud-ack shape — even
+        # though no other Header fields are populated, those two non-zero
+        # routing fields disqualify it.
+        assert decoded[0].is_cloud_ack() is False
+
+    def test_unroutable_header_includes_populated_fields(self) -> None:
+        # ListFields()-based extraction must surface every populated
+        # Header field. We hide cmd_func/cmd_id (redundant with the
+        # top-level attrs) and pdata (binary; available via hex slot).
+        from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
+
+        envelope_pb2: Any = cast(Any, _envelope_pb2)
+        env = envelope_pb2.HeaderMessage()
+        h = env.header.add()
+        h.cmd_func = 99
+        h.cmd_id = 42
+        h.seq = 12345
+        h.src = 32
+        h.dest = 32
+        setattr(h, "from", "ios")
+        h.device_sn = "SN1234"
+
+        decoded = decode_envelope(env.SerializeToString())
+        assert len(decoded) == 1
+        m = decoded[0]
+        assert m.fields == {
+            "seq": 12345,
+            "src": 32,
+            "dest": 32,
+            "from": "ios",
+            "device_sn": "SN1234",
+        }
+        # cmd_func/cmd_id were stripped from the fields dict (they live
+        # on the dataclass directly) but ARE still queryable.
+        assert "cmd_func" not in m.fields
+        assert "cmd_id" not in m.fields
+        assert m.cmd_func == 99
+        assert m.cmd_id == 42
+        # Without include_raw_payload_hex, the hex slot stays None even
+        # if pdata was present.
+        assert m.raw_payload_hex is None
+
+    def test_raw_payload_hex_opt_in(self) -> None:
+        from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
+
+        envelope_pb2: Any = cast(Any, _envelope_pb2)
+        env = envelope_pb2.HeaderMessage()
+        h = env.header.add()
+        h.cmd_func = 99
+        h.cmd_id = 42
+        h.pdata = b"\xde\xad\xbe\xef"
+
+        # Default: hex slot is not populated.
+        d1 = decode_envelope(env.SerializeToString())
+        assert d1[0].raw_payload_hex is None
+
+        # Opt-in: hex slot mirrors the pdata bytes.
+        d2 = decode_envelope(env.SerializeToString(), include_raw_payload_hex=True)
+        assert d2[0].raw_payload_hex == "deadbeef"
 
     def test_known_and_unknown_coexist(self) -> None:
         # Real envelopes mix known and unknown headers. Make sure the
         # known one still gets through when an unknown one is in the
-        # same envelope.
+        # same envelope — and the unknown one surfaces as UnroutableHeader
+        # instead of being silently dropped.
         from ecoflow_delta.proto import delta3plus_pb2 as _delta3plus_pb2
         from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
 
@@ -178,9 +243,87 @@ class TestUnknownCommandSkipped:
         h2.pdata = inner.SerializeToString()
 
         decoded = decode_envelope(env.SerializeToString())
+        assert len(decoded) == 2
+        type_names = {m.type_name for m in decoded}
+        assert type_names == {"UnroutableHeader", "DisplayPropertyUpload"}
+        display = next(m for m in decoded if m.type_name == "DisplayPropertyUpload")
+        assert display.fields["pow_out_sum_w"] == 42.0
+
+
+class TestCloudAckDetection:
+    """The 7-byte ACK shape (cmd_func=0, cmd_id=0, only seq populated)
+    is the broker's way of acknowledging a latestQuotas request against
+    an idle device. We need to detect it specifically so the CLI can
+    emit a different timeout message ("device idle" vs "broker silent").
+    """
+
+    def test_minimal_seq_only_header_is_cloud_ack(self) -> None:
+        # Synthesize the exact wire shape EcoFlow's broker sends: a
+        # Header with only seq populated. cmd_func/cmd_id default to 0
+        # on the wire (proto3 absent ≡ default value, and our binding
+        # surfaces that as int 0).
+        from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
+
+        envelope_pb2: Any = cast(Any, _envelope_pb2)
+        env = envelope_pb2.HeaderMessage()
+        h = env.header.add()
+        h.seq = 332171095  # arbitrary; mirrors a value seen in the field
+
+        payload = env.SerializeToString()
+        decoded = decode_envelope(payload)
         assert len(decoded) == 1
-        assert decoded[0].type_name == "DisplayPropertyUpload"
-        assert decoded[0].fields["pow_out_sum_w"] == 42.0
+        m = decoded[0]
+        assert m.type_name == "UnroutableHeader"
+        assert m.cmd_func == 0
+        assert m.cmd_id == 0
+        assert m.fields == {"seq": 332171095}
+        assert m.is_cloud_ack() is True
+
+    def test_non_ack_unroutable_does_not_match_cloud_ack(self) -> None:
+        # cmd_func/cmd_id non-zero — even if no other Header fields are
+        # populated — is NOT the cloud-ack shape.
+        from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
+
+        envelope_pb2: Any = cast(Any, _envelope_pb2)
+        env = envelope_pb2.HeaderMessage()
+        h = env.header.add()
+        h.cmd_func = 99
+        h.cmd_id = 42
+
+        decoded = decode_envelope(env.SerializeToString())
+        assert decoded[0].is_cloud_ack() is False
+
+    def test_seqless_empty_header_is_still_cloud_ack(self) -> None:
+        # Defensive: a Header with literally no populated fields at all
+        # also satisfies the ACK shape (cmd_func and cmd_id default to 0,
+        # no other fields). The broker hasn't been observed to send
+        # exactly this in the wild but the predicate should be inclusive.
+        from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
+
+        envelope_pb2: Any = cast(Any, _envelope_pb2)
+        env = envelope_pb2.HeaderMessage()
+        env.header.add()  # add an empty header
+
+        decoded = decode_envelope(env.SerializeToString())
+        assert len(decoded) == 1
+        assert decoded[0].is_cloud_ack() is True
+
+    def test_cloud_ack_with_extra_populated_field_is_not_ack(self) -> None:
+        # If the broker ever sends a cmd_func=0/cmd_id=0 message with
+        # actual content (e.g. src + seq), we treat it as unroutable but
+        # NOT as the minimal ack — there's data here a human should look
+        # at via --debug.
+        from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
+
+        envelope_pb2: Any = cast(Any, _envelope_pb2)
+        env = envelope_pb2.HeaderMessage()
+        h = env.header.add()
+        h.seq = 1
+        h.src = 32
+
+        decoded = decode_envelope(env.SerializeToString())
+        assert decoded[0].type_name == "UnroutableHeader"
+        assert decoded[0].is_cloud_ack() is False
 
 
 class TestApplyMvToV:
@@ -276,8 +419,14 @@ class TestEncodeLatestQuotasRequest:
 
     def test_decode_envelope_accepts_our_encoded_request(self) -> None:
         # The envelope our encoder produces must round-trip through the
-        # decoder without raising. The decoder returns [] because the
-        # header has no cmd_func/cmd_id (so no routing happens), but the
-        # envelope-parse step must succeed.
+        # decoder without raising. Under the new contract it surfaces as
+        # an UnroutableHeader (no cmd_func/cmd_id were set, so the
+        # routing table doesn't match) — but importantly it is NOT a
+        # cloud_ack because src/dest/from are populated.
         payload = encode_latest_quotas_request(seq=42)
-        assert decode_envelope(payload) == []
+        decoded = decode_envelope(payload)
+        assert len(decoded) == 1
+        m = decoded[0]
+        assert m.type_name == "UnroutableHeader"
+        assert m.is_cloud_ack() is False  # we set src/dest/from, not just seq
+        assert m.fields == {"src": 32, "dest": 32, "seq": 42, "from": "ios"}

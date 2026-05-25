@@ -22,9 +22,14 @@ cmd_func    cmd_id    Inner message type
 32          2         ``CMSHeartBeatReport``
 ==========  ========  ===============================
 
-Anything outside the table is logged at ``DEBUG`` level and skipped — we
+Anything outside the table is surfaced as a synthetic
+:class:`DecodedMessage` with ``type_name='UnroutableHeader'`` — we
 don't crash on unknowns, because EcoFlow firmware updates regularly add
-new sub-messages we don't care about for telemetry.
+new sub-messages we don't care about for telemetry, AND because the
+EcoFlow broker has a documented "ACK-only" response shape (a Header
+with ``cmd_func=0, cmd_id=0`` and effectively no payload) that we
+specifically want to detect downstream. See
+:meth:`DecodedMessage.is_cloud_ack`.
 
 Unit conversion: in ``RuntimePropertyUpload``, fields ``bms_min_cell_vol``
 (field 256) and ``bms_max_cell_vol`` (field 257) are millivolts. The
@@ -89,12 +94,24 @@ _MV_TO_V_FIELDS_RUNTIME: frozenset[str] = frozenset(
 # ---------------------------------------------------------------------------
 
 
+# Sentinel type name for headers whose (cmd_func, cmd_id) is not in
+# _ROUTING. Surfaced rather than silently dropped so the CLI can render
+# them in --debug mode and the timeout-diagnostic path can distinguish
+# "broker is silent" from "broker is acking but device is idle".
+_UNROUTABLE_TYPE_NAME = "UnroutableHeader"
+
+
 @dataclass(frozen=True)
 class DecodedMessage:
     """One inner message extracted from an MQTT envelope.
 
     Frozen so callers can safely use these as dict keys or stash them in
     sets if they want to deduplicate by ``(cmd_func, cmd_id, seq)``.
+
+    For routed messages, ``fields`` contains the protobuf-decoded inner
+    payload. For unroutable messages (``type_name='UnroutableHeader'``),
+    ``fields`` instead contains every populated Header field — the inner
+    pdata (if any) is left unparsed because we don't know its schema.
     """
 
     cmd_func: int
@@ -107,6 +124,41 @@ class DecodedMessage:
     seq: int | None = None
     src: int | None = None
     device_sn: str | None = None
+
+    # Hex-rendered raw pdata bytes (for UnroutableHeader). Computed lazily
+    # at decode time only when ``include_raw_payload_hex=True`` is passed
+    # to :func:`decode_envelope`; otherwise None. Kept as a string so the
+    # frozen dataclass remains hashable without forcing a bytes-to-tuple
+    # conversion at every construction site.
+    raw_payload_hex: str | None = None
+
+    def is_cloud_ack(self) -> bool:
+        """Return True if this message is the EcoFlow broker's minimal ACK.
+
+        Empirically the broker responds to a ``latestQuotas`` request
+        against an *idle* device with a 7-byte envelope: one Header whose
+        only populated field is ``seq``. ``cmd_func`` and ``cmd_id`` are
+        absent (which the protobuf binding surfaces as their default
+        value, 0). No pdata, no src/dest, no device_sn — just a sequence
+        echo.
+
+        Detection rule: this is an UnroutableHeader, cmd_func and cmd_id
+        are both zero, and the populated-fields dict contains only the
+        ``seq`` key. We intentionally don't pin on byte-length because
+        the protobuf wire encoding of a Header-with-only-seq isn't always
+        exactly 7 bytes — large seq values varint-encode to more bytes,
+        and HeaderMessage adds 2 bytes of framing — but the field shape
+        is invariant.
+        """
+        if self.type_name != _UNROUTABLE_TYPE_NAME:
+            return False
+        if self.cmd_func != 0 or self.cmd_id != 0:
+            return False
+        # Allow seq to be present-or-absent; both shapes are observed in
+        # the wild. The discriminating signal is that NO field other than
+        # seq is populated.
+        non_seq_keys = set(self.fields.keys()) - {"seq"}
+        return not non_seq_keys
 
 
 # Constants for the `latestQuotas` request envelope. These values come
@@ -172,13 +224,19 @@ def encode_latest_quotas_request(seq: int | None = None) -> bytes:
     return envelope.SerializeToString()
 
 
-def decode_envelope(payload: bytes) -> list[DecodedMessage]:
-    """Parse an MQTT envelope and decode every routable inner message.
+def decode_envelope(
+    payload: bytes,
+    *,
+    include_raw_payload_hex: bool = False,
+) -> list[DecodedMessage]:
+    """Parse an MQTT envelope and decode every inner message.
 
     Returns a list (possibly empty) of :class:`DecodedMessage`. Headers
-    whose ``(cmd_func, cmd_id)`` is not in the routing table are logged at
-    DEBUG and skipped. Headers whose inner payload fails to ParseFromString
-    are also logged at DEBUG and skipped — we never raise on partial decode
+    whose ``(cmd_func, cmd_id)`` is not in the routing table are surfaced
+    as ``DecodedMessage(type_name='UnroutableHeader', ...)`` with their
+    populated Header fields exposed in ``fields`` — they are *not*
+    silently dropped. Headers whose inner payload fails to ParseFromString
+    are logged at DEBUG and skipped — we never raise on partial decode
     failures, because we'd rather emit *some* telemetry than none.
 
     Parameters
@@ -186,6 +244,11 @@ def decode_envelope(payload: bytes) -> list[DecodedMessage]:
     payload:
         Raw bytes received on ``/app/device/property/<SN>``. Must be a
         protobuf-serialized ``HeaderMessage``.
+    include_raw_payload_hex:
+        When ``True``, populate :attr:`DecodedMessage.raw_payload_hex`
+        for unroutable headers with the hex-encoded ``pdata`` bytes. Lazy
+        opt-in because hex-encoding is wasted CPU + memory in the
+        common case where the caller just wants the routed telemetry.
 
     Raises
     ------
@@ -203,7 +266,7 @@ def decode_envelope(payload: bytes) -> list[DecodedMessage]:
 
     decoded: list[DecodedMessage] = []
     for header in envelope.header:
-        result = _decode_header(header)
+        result = _decode_header(header, include_raw_payload_hex=include_raw_payload_hex)
         if result is not None:
             decoded.append(result)
     return decoded
@@ -214,19 +277,39 @@ def decode_envelope(payload: bytes) -> list[DecodedMessage]:
 # ---------------------------------------------------------------------------
 
 
-def _decode_header(header: Any) -> DecodedMessage | None:
-    """Dispatch a single ``Header`` to its inner message type."""
+def _decode_header(
+    header: Any,
+    *,
+    include_raw_payload_hex: bool = False,
+) -> DecodedMessage | None:
+    """Dispatch a single ``Header`` to its inner message type.
+
+    Headers whose ``(cmd_func, cmd_id)`` is in the routing table return a
+    fully-decoded :class:`DecodedMessage`. Headers that aren't return a
+    synthetic :class:`DecodedMessage` with ``type_name='UnroutableHeader'``
+    so the caller can introspect (and, importantly, distinguish them from
+    "no message at all" in the timeout-diagnostic path).
+    """
     cmd_func = int(header.cmd_func)
     cmd_id = int(header.cmd_id)
 
     route = _ROUTING.get((cmd_func, cmd_id))
     if route is None:
+        # Surface as UnroutableHeader rather than dropping. We log at
+        # DEBUG (still useful in --debug mode) AND return a sentinel so
+        # the CLI's timeout-diagnostic path can count these and detect
+        # the cloud-ACK-only failure mode.
         logger.debug(
-            "skipping unknown EcoFlow MQTT message: cmd_func=%s cmd_id=%s",
+            "unroutable EcoFlow MQTT header: cmd_func=%s cmd_id=%s",
             cmd_func,
             cmd_id,
         )
-        return None
+        return _build_unroutable_message(
+            header,
+            cmd_func,
+            cmd_id,
+            include_raw_payload_hex=include_raw_payload_hex,
+        )
 
     proto_cls, type_name = route
     pdata = _maybe_decrypt(
@@ -259,6 +342,65 @@ def _decode_header(header: Any) -> DecodedMessage | None:
         seq=int(header.seq) if header.HasField("seq") else None,
         src=int(header.src) if header.HasField("src") else None,
         device_sn=str(header.device_sn) if header.HasField("device_sn") else None,
+    )
+
+
+# Header fields that are *routing metadata*, not "user-visible" payload.
+# When we surface an UnroutableHeader, we still expose seq/src/dest/etc
+# inside the ``fields`` dict so a curious user can see them in --debug,
+# but cmd_func and cmd_id are already redundant with the top-level
+# attributes of DecodedMessage and would just add noise.
+_HEADER_FIELDS_TO_HIDE: frozenset[str] = frozenset({"cmd_func", "cmd_id"})
+
+# Header field of type `bytes` that we *never* want to inline into the
+# fields dict (it's binary, often long, and the hex form is available via
+# raw_payload_hex when the caller asks for it).
+_HEADER_BYTES_FIELDS: frozenset[str] = frozenset({"pdata"})
+
+
+def _build_unroutable_message(
+    header: Any,
+    cmd_func: int,
+    cmd_id: int,
+    *,
+    include_raw_payload_hex: bool,
+) -> DecodedMessage:
+    """Construct a DecodedMessage describing an unroutable header.
+
+    Walks the header's ListFields() to find every field that was
+    actually populated on the wire (proto3 ``optional`` semantics).
+    This gives us a generic, schema-agnostic dump that works whether
+    the broker sends us a 7-byte ACK or a brand-new unknown sub-message
+    we haven't routed yet.
+    """
+    populated: dict[str, Any] = {}
+    raw_payload_hex: str | None = None
+
+    # ListFields() returns [(FieldDescriptor, value), ...] for every
+    # field that was actually set on the wire. This is the canonical
+    # protobuf-Python idiom for "what did the sender actually populate?"
+    # and works without us hard-coding the field list.
+    for descriptor, value in header.ListFields():
+        name = descriptor.name
+        if name in _HEADER_FIELDS_TO_HIDE:
+            continue
+        if name in _HEADER_BYTES_FIELDS:
+            # Bytes fields get their own hex slot — don't shove raw
+            # bytes into the user-visible dict.
+            if include_raw_payload_hex:
+                raw_payload_hex = bytes(value).hex()
+            continue
+        populated[name] = value
+
+    return DecodedMessage(
+        cmd_func=cmd_func,
+        cmd_id=cmd_id,
+        type_name=_UNROUTABLE_TYPE_NAME,
+        fields=populated,
+        seq=int(header.seq) if header.HasField("seq") else None,
+        src=int(header.src) if header.HasField("src") else None,
+        device_sn=str(header.device_sn) if header.HasField("device_sn") else None,
+        raw_payload_hex=raw_payload_hex,
     )
 
 
