@@ -175,6 +175,31 @@ state in <100ms. While idle, the broker acknowledges our `latestQuotas`
 requests with a minimal envelope (~7 bytes, no payload) — surfaced as
 an `UnroutableHeader` whose `is_cloud_ack()` predicate returns True.
 
+### Failure modes the diagnostic surfaces
+
+When `mqtt-status` times out without receiving routable telemetry, the
+error message names the specific failure mode it detected. The four
+canonical cases:
+
+1. **ZERO messages** — broker accepted our subscription but sent
+   nothing. Usually means the connection is fine but the cloud has no
+   state to forward. Power the device on / wake it up.
+2. **`code=-2` (device offline cloud-side)** — broker affirmatively
+   reports the device offline. This is upstream's documented "device
+   offline" path (`ecoflow_utils.js` lines 318-322): the EcoFlow cloud
+   has lost contact with the unit. Not a project bug — power-cycle the
+   device or wait for it to reconnect.
+3. **IDLE cloud-side (cloud-ACK envelopes only)** — broker acknowledged
+   our `latestQuotas` request with a content-free 7-byte response but
+   never forwarded any telemetry. This is the "active session expired"
+   case: the cloud is willing to talk to us but won't ask the device
+   anything until you re-activate it.
+4. **Mixed / unknown** — broker is chatty on topics we don't decode, or
+   sent some mix of the above three. Re-run with `--debug` for full
+   wire logging.
+
+### Re-activating an idle device
+
 To get telemetry right now: **open the EcoFlow app once**, then run
 `mqtt-status`. The 15-minute active window starts from when you close
 the app.
@@ -190,8 +215,8 @@ set, and `0` (one-shot, no re-publish) otherwise. Pass `0` to disable
 re-publishing explicitly.
 
 To test whether a **fresh authentication cycle** re-activates an idle
-device autonomously (this is the open experimental question — we don't
-yet know if it works), use `--reauth-interval`:
+device autonomously (this is one of two experimental levers — we don't
+yet know if either works), use `--reauth-interval`:
 
 ```bash
 uv run ecoflow mqtt-status --continuous --poll-interval 300 --reauth-interval 600 --debug
@@ -203,20 +228,45 @@ re-runs the consumer auth flow with fresh credentials, reconnects, and
 resumes streaming. Auth failures are retried with exponential backoff
 capped at 60s.
 
+### `--wake-probe` (experiment)
+
+The other experimental lever is `--wake-probe`. The IoT Open developer
+API endpoint `/iot-open/sign/device/quota/all` is blocked for the
+DELTA 3 Plus (returns HTTP 422 with `code != "0"`), but the *act of
+making the developer-signed call itself* may serve as a wake-up signal
+cloud-side. This is the open hypothesis; we don't yet know if it works.
+
+```bash
+uv run ecoflow mqtt-status --wake-probe --debug                   # one-shot probe + listen
+uv run ecoflow mqtt-status --continuous --wake-probe --wake-interval 120 --debug
+```
+
+When set, the CLI fires one wake probe before MQTT connect (and,
+optionally, every `--wake-interval` seconds inside the continuous
+loop). Each probe logs the HTTP status, EcoFlow `code`, latency in ms,
+and EcoFlow `message`. The probe **never raises** — its whole purpose is
+to tell you "we tried, here's what happened." If it works, you'll see
+telemetry arrive shortly after a probe; if it doesn't, you'll just see
+a stream of `http_ok=False code=2010 latency=…ms` lines and the device
+will stay idle.
+
+If you experiment with this and find it does (or doesn't) re-activate
+your device, please leave a note in `samples/` and we'll either promote
+the path or remove the flag.
+
+### `--debug` mode
+
 In `--debug` mode, the CLI:
 
 * Subscribes to the `/app/<userId>/#` wildcard to see every message
   the broker delivers for your account.
 * Logs every incoming topic + byte length to stderr.
-* Renders unroutable headers (including cloud-ACK envelopes) as
-  separate visual blocks so you can tell "broker is silent" from
-  "broker is acking but device is idle" at a glance.
-
-When `mqtt-status` times out without receiving routable telemetry, the
-error message names the specific failure mode it detected: "broker
-delivered ZERO messages" (device offline), "device is IDLE cloud-side"
-(broker acked but didn't forward), or "broker delivered N message(s)
-on K topic(s)" (mixed / unknown).
+* Renders unroutable headers as separate visual blocks so you can
+  distinguish at a glance:
+  * `device offline (cloud reports code=-2, seq=…)` — affirmative
+    offline marker.
+  * `cloud-ACK envelope (seq=…, hex=…)` — content-free acknowledgement.
+  * a yellow `UnroutableHeader` table — anything else we don't route.
 
 ## Field normalization notes
 

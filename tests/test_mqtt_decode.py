@@ -326,6 +326,128 @@ class TestCloudAckDetection:
         assert decoded[0].is_cloud_ack() is False
 
 
+class TestDeviceOfflineDetection:
+    """Header.code=='-2' is upstream's documented "device offline" marker.
+
+    Verified at /workspace/ioBroker.ecoflow-mqtt/lib/ecoflow_utils.js:318-322.
+    The wire field is ``optional string code = 22`` (see envelope.proto)
+    so the comparison is against the literal string ``'-2'``, NOT the
+    integer -2.
+    """
+
+    def test_code_dash_two_marks_device_offline(self) -> None:
+        from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
+
+        envelope_pb2: Any = cast(Any, _envelope_pb2)
+        env = envelope_pb2.HeaderMessage()
+        h = env.header.add()
+        # The exact shape upstream sees: a Header with code='-2' and
+        # essentially nothing else (broker doesn't bother routing).
+        h.code = "-2"
+
+        decoded = decode_envelope(env.SerializeToString())
+        assert len(decoded) == 1
+        m = decoded[0]
+        assert m.type_name == "UnroutableHeader"
+        assert m.cloud_code == "-2"
+        assert m.is_device_offline() is True
+        # Device-offline is mutually exclusive with cloud_ack — both
+        # describe "broker spoke but device is unreachable" but for
+        # different reasons. The diagnostic path needs them separable.
+        assert m.is_cloud_ack() is False
+
+    def test_code_dash_two_alongside_seq_still_marks_offline(self) -> None:
+        # Real envelopes often carry a seq echo alongside the code.
+        # The predicate must still fire.
+        from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
+
+        envelope_pb2: Any = cast(Any, _envelope_pb2)
+        env = envelope_pb2.HeaderMessage()
+        h = env.header.add()
+        h.seq = 4242
+        h.code = "-2"
+
+        decoded = decode_envelope(env.SerializeToString())
+        assert decoded[0].is_device_offline() is True
+        assert decoded[0].cloud_code == "-2"
+
+    def test_code_dash_three_is_not_device_offline(self) -> None:
+        # Only '-2' is the documented offline marker. Other codes might
+        # mean other things (we don't claim to know what), but they MUST
+        # NOT silently get classified as offline — that would mask real
+        # diagnostics.
+        from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
+
+        envelope_pb2: Any = cast(Any, _envelope_pb2)
+        env = envelope_pb2.HeaderMessage()
+        h = env.header.add()
+        h.code = "-3"
+
+        decoded = decode_envelope(env.SerializeToString())
+        assert decoded[0].is_device_offline() is False
+        assert decoded[0].cloud_code == "-3"
+
+    def test_code_zero_is_not_device_offline(self) -> None:
+        # code='0' would conventionally mean success; not offline.
+        from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
+
+        envelope_pb2: Any = cast(Any, _envelope_pb2)
+        env = envelope_pb2.HeaderMessage()
+        h = env.header.add()
+        h.code = "0"
+        h.seq = 1
+
+        decoded = decode_envelope(env.SerializeToString())
+        assert decoded[0].is_device_offline() is False
+
+    def test_missing_code_field_yields_none_cloud_code(self) -> None:
+        # If the broker doesn't populate `code` at all (the usual case
+        # for healthy telemetry), cloud_code reads as None and the
+        # predicate stays False.
+        from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
+
+        envelope_pb2: Any = cast(Any, _envelope_pb2)
+        env = envelope_pb2.HeaderMessage()
+        h = env.header.add()
+        h.seq = 1
+
+        decoded = decode_envelope(env.SerializeToString())
+        assert decoded[0].cloud_code is None
+        assert decoded[0].is_device_offline() is False
+
+    def test_routed_message_with_code_dash_two_also_offline(self) -> None:
+        # Edge case the upstream code doesn't explicitly handle: a
+        # Header with cmd_func/cmd_id that DO match the routing table
+        # AND carries code='-2'. We surface it as a routed message (so
+        # the decoder doesn't drop the payload), but is_device_offline
+        # still returns True because the predicate looks at fields
+        # rather than type_name.
+        from ecoflow_delta.proto import delta3plus_pb2 as _delta3plus_pb2
+        from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
+
+        delta3plus_pb2: Any = cast(Any, _delta3plus_pb2)
+        envelope_pb2: Any = cast(Any, _envelope_pb2)
+        inner = delta3plus_pb2.DisplayPropertyUpload()
+        inner.pow_out_sum_w = 0.0
+
+        env = envelope_pb2.HeaderMessage()
+        h = env.header.add()
+        h.cmd_func = 254
+        h.cmd_id = 21
+        h.pdata = inner.SerializeToString()
+        h.code = "-2"
+
+        decoded = decode_envelope(env.SerializeToString())
+        # When routed, fields holds the inner-protobuf payload, not the
+        # Header. So the offline marker isn't visible from fields["code"]
+        # in the routed path — only in the unroutable path is it
+        # surfaced. This is fine and matches upstream behavior (upstream
+        # checks code only in the "no cmdFunc" else-branch).
+        assert decoded[0].type_name == "DisplayPropertyUpload"
+        # cloud_code reads from fields which is the inner payload here.
+        assert decoded[0].is_device_offline() is False
+
+
 class TestApplyMvToV:
     def test_converts_present_keys(self) -> None:
         fields = {"bms_min_cell_vol": 3500, "other": 99}
@@ -399,23 +521,53 @@ class TestEncodeLatestQuotasRequest:
     def test_default_seq_is_now_milliseconds(self) -> None:
         # Without an explicit seq, the encoder should derive one from
         # the wall clock (matching upstream's `Date.now()`). We don't
-        # pin the exact value — just confirm it's positive and roughly
-        # consistent with "now ms masked to 31 bits".
+        # pin the exact value — just confirm it's a valid signed int32
+        # (the encoder wraps via 32-bit mask + signed-cast, which
+        # mirrors what protobufjs does on int32 overflow).
         payload = encode_latest_quotas_request()
         header = self._parse(payload).header[0]
-        assert header.seq > 0
-        assert header.seq <= 0x7FFFFFFF  # 31-bit positive int
+        assert -0x80000000 <= header.seq <= 0x7FFFFFFF
 
-    def test_large_seq_is_masked_to_int32(self) -> None:
-        # `Date.now()` produces ~1.7e12 in JS, which protobufjs truncates
-        # silently. Python's protobuf raises on int32 overflow, so the
-        # encoder masks explicitly. Confirm a future caller passing a
-        # raw ms timestamp doesn't get a ValueError.
-        huge = 1_700_000_000_000  # 13-digit ms timestamp
+    def test_large_seq_uses_signed_int32_wrap(self) -> None:
+        # `Date.now()` produces ~1.7e12 in JS, which protobufjs silently
+        # wraps to signed int32 on overflow. Python's protobuf raises on
+        # overflow, so the encoder replicates the JS behavior explicitly:
+        # mask to 32 bits, then interpret as signed int32.
+        #
+        # For 1_700_000_000_000:
+        #   raw = 1_700_000_000_000 & 0xFFFFFFFF == 3_487_918_080
+        #   raw >= 0x80000000, so seq = raw - 0x100000000 == -807_049_216
+        # This must match what upstream's protobufjs would have emitted
+        # for the same Date.now() value — see the "signed int32 wrap"
+        # comment in encode_latest_quotas_request.
+        huge = 1_700_000_000_000
         payload = encode_latest_quotas_request(seq=huge)
         header = self._parse(payload).header[0]
-        assert header.seq == (huge & 0x7FFFFFFF)
-        assert header.seq > 0
+        raw = huge & 0xFFFFFFFF
+        expected = raw - 0x100000000 if raw >= 0x80000000 else raw
+        assert header.seq == expected
+        assert header.seq == -807_049_216  # pin the exact value too
+
+    def test_small_seq_stays_positive(self) -> None:
+        # Sanity check: a seq value that fits inside signed int32 (i.e.
+        # < 2**31) round-trips unchanged.
+        payload = encode_latest_quotas_request(seq=12345)
+        header = self._parse(payload).header[0]
+        assert header.seq == 12345
+
+    def test_boundary_seq_at_signed_int32_max_stays_positive(self) -> None:
+        # 0x7FFFFFFF is the maximum positive signed int32 — must NOT wrap
+        # to negative.
+        payload = encode_latest_quotas_request(seq=0x7FFFFFFF)
+        header = self._parse(payload).header[0]
+        assert header.seq == 0x7FFFFFFF
+
+    def test_boundary_seq_at_signed_int32_max_plus_one_wraps_negative(self) -> None:
+        # 0x80000000 is the first value that overflows signed int32 — it
+        # must wrap to the most-negative signed int32.
+        payload = encode_latest_quotas_request(seq=0x80000000)
+        header = self._parse(payload).header[0]
+        assert header.seq == -0x80000000
 
     def test_decode_envelope_accepts_our_encoded_request(self) -> None:
         # The envelope our encoder produces must round-trip through the

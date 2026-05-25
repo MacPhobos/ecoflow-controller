@@ -160,6 +160,39 @@ class DecodedMessage:
         non_seq_keys = set(self.fields.keys()) - {"seq"}
         return not non_seq_keys
 
+    @property
+    def cloud_code(self) -> str | None:
+        """Return the Header ``code`` field if present, else None.
+
+        ``code`` is ``optional string`` at field 22 in envelope.proto.
+        The EcoFlow broker uses it to communicate cloud-side status:
+        ``'-2'`` means "device offline cloud-side" (see
+        :meth:`is_device_offline`). Other values have been observed but
+        their meanings aren't documented upstream. Exposed as a property
+        rather than a top-level dataclass attribute because the frozen
+        dataclass already accepts it via the ``fields`` dict at
+        construction time and we don't want to break existing callers.
+        """
+        value = self.fields.get("code")
+        return str(value) if value is not None else None
+
+    def is_device_offline(self) -> bool:
+        """Return True if the broker reports the device offline (code=-2).
+
+        Upstream rule (``ecoflow_utils.js`` lines 318-322, pinned commit):
+        when a Header carries ``code == '-2'``, the device is offline
+        cloud-side and the broker has no fresh telemetry to forward.
+        Upstream has zero recovery logic — they just label the device
+        offline and keep polling. We surface the predicate so the CLI's
+        timeout-diagnostic path can render a clear "device offline"
+        message rather than a generic UnroutableHeader dump.
+
+        ``code`` is a STRING on the wire (per envelope.proto field 22 and
+        the upstream comparison ``msgobj.header[i].code == '-2'``), so we
+        compare against the string ``'-2'`` exactly — not the integer -2.
+        """
+        return self.cloud_code == "-2"
+
 
 # Constants for the `latestQuotas` request envelope. These values come
 # directly from upstream — see ``lib/dict_data/ef_delta3plus_data.js`` in
@@ -207,11 +240,16 @@ def encode_latest_quotas_request(seq: int | None = None) -> bytes:
     """
     if seq is None:
         seq = int(time.time() * 1000)
-    # `seq` is an int32 on the wire. Upstream uses ``Date.now()`` (a 13-digit
-    # ms timestamp) and relies on protobufjs to truncate; Python's protobuf
-    # raises on overflow, so we mask explicitly. Masking to 31 bits keeps
-    # the value positive (avoids sign-extension surprises on the broker).
-    seq = seq & 0x7FFFFFFF
+    # ``seq`` is an int32 on the wire (per ``envelope.proto`` field 14 and
+    # the upstream ``setHeader`` definition). Upstream uses ``Date.now()``
+    # (a 13-digit ms timestamp) and relies on protobufjs to silently wrap
+    # to signed int32 on overflow. Python's protobuf raises on overflow,
+    # so we replicate the JS behavior explicitly: mask to 32 bits, then
+    # interpret the result as a SIGNED int32. This means roughly half of
+    # all wall-clock timestamps will produce a negative seq on the wire,
+    # which matches what upstream actually sends.
+    raw = seq & 0xFFFFFFFF
+    seq = raw - 0x100000000 if raw >= 0x80000000 else raw
 
     envelope = envelope_pb2.HeaderMessage()
     header = envelope.header.add()

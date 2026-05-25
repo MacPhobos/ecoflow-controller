@@ -6,7 +6,9 @@ decoded :class:`~ecoflow_delta.mqtt_decode.DecodedMessage` objects as
 they arrive.
 
 Topic strategy (mirrors upstream ``createSubscribeTopics`` in
-``foxthefox/ioBroker.ecoflow-mqtt/lib/ecoflow_utils.js``):
+``foxthefox/ioBroker.ecoflow-mqtt/lib/ecoflow_utils.js`` lines 2556-2572
+exactly — all five per-device topics, including the outbound ``/get``
+and ``/set``):
 
 * ``/app/device/property/<SN>`` — unsolicited push from the device.
   Quiet when the device is idle; this is why a passive listen against
@@ -17,6 +19,13 @@ Topic strategy (mirrors upstream ``createSubscribeTopics`` in
 * ``/app/<userId>/<SN>/thing/property/set_reply`` — subscribed only
   because it shares the same envelope shape and is harmless; if a
   future EcoFlow change starts pushing updates here we'll see them.
+* ``/app/<userId>/<SN>/thing/property/get`` — unusual to subscribe to
+  an outbound topic, but upstream does it. Cheap and lets us observe
+  our own publishes echo back (some brokers do that) plus anything
+  another client on the same userId publishes.
+* ``/app/<userId>/<SN>/thing/property/set`` — same reasoning as
+  ``/get`` above. Both are zero-cost if the broker never publishes on
+  them; if it does, we'd want to see it.
 
 Publish strategy: immediately after subscribing, publish a
 protobuf-encoded ``latestQuotas`` request to
@@ -59,6 +68,7 @@ logger = logging.getLogger(__name__)
 _PROPERTY_TOPIC_TEMPLATE = "/app/device/property/{sn}"
 _GET_TOPIC_TEMPLATE = "/app/{user_id}/{sn}/thing/property/get"
 _GET_REPLY_TOPIC_TEMPLATE = "/app/{user_id}/{sn}/thing/property/get_reply"
+_SET_TOPIC_TEMPLATE = "/app/{user_id}/{sn}/thing/property/set"
 _SET_REPLY_TOPIC_TEMPLATE = "/app/{user_id}/{sn}/thing/property/set_reply"
 
 # Wildcard used by --debug to capture *everything* the broker sends for
@@ -89,6 +99,15 @@ def get_topic(user_id: str, device_sn: str) -> str:
 def get_reply_topic(user_id: str, device_sn: str) -> str:
     """Return the ``/thing/property/get_reply`` topic for active-request replies."""
     return _GET_REPLY_TOPIC_TEMPLATE.format(user_id=user_id, sn=device_sn)
+
+
+def set_topic(user_id: str, device_sn: str) -> str:
+    """Return the ``/thing/property/set`` topic (subscribed defensively).
+
+    Unusual to subscribe to an outbound topic; we do it to match upstream
+    (see ``createSubscribeTopics`` in ``ecoflow_utils.js`` lines 2556-2572).
+    """
+    return _SET_TOPIC_TEMPLATE.format(user_id=user_id, sn=device_sn)
 
 
 def set_reply_topic(user_id: str, device_sn: str) -> str:
@@ -131,6 +150,16 @@ class StreamStats:
     # Surfaced in the timeout diagnostic so we know whether to investigate
     # new firmware messages.
     unroutable_header_count: int = 0
+
+    # Count of headers carrying ``code == '-2'`` (the cloud-side
+    # device-offline signal documented in upstream ``ecoflow_utils.js``
+    # lines 318-322). Distinct from cloud_ack_count: a code=-2 envelope
+    # is the broker affirmatively telling us the device is offline,
+    # whereas a cloud-ack is the broker saying "I heard you" without
+    # taking a position on device state. Surfacing this separately lets
+    # the timeout diagnostic render "device offline (cloud reports
+    # code=-2)" instead of a confusing generic UnroutableHeader dump.
+    device_offline_count: int = 0
 
     # Number of successful latestQuotas re-publishes performed by the
     # poll-interval background task. ``request_published`` covers the
@@ -247,15 +276,31 @@ async def stream_telemetry(
     push_topic = property_topic(device_sn)
     reply_topic = get_reply_topic(user_id, device_sn)
     set_reply = set_reply_topic(user_id, device_sn)
-    publish_topic = get_topic(user_id, device_sn)
+    get_outbound = get_topic(user_id, device_sn)
+    set_outbound = set_topic(user_id, device_sn)
+    publish_topic = get_outbound  # we publish latestQuotas on the same /get path
 
     async with open_mqtt_client(credentials) as client:
         # Subscribe BEFORE publishing the request — otherwise the reply
-        # can race past our subscription and disappear.
+        # can race past our subscription and disappear. Upstream subscribes
+        # to all FIVE per-device topics; we mirror that exactly even though
+        # ``/get`` and ``/set`` are outbound topics. Reasoning: the broker
+        # may echo our own publish, another client (e.g. the mobile app)
+        # on the same userId would publish there too, and the cost of an
+        # extra SUBSCRIBE on an idle topic is essentially zero.
         await client.subscribe(push_topic)
         await client.subscribe(reply_topic)
         await client.subscribe(set_reply)
-        logger.info("subscribed to %s, %s, %s", push_topic, reply_topic, set_reply)
+        await client.subscribe(get_outbound)
+        await client.subscribe(set_outbound)
+        logger.info(
+            "subscribed to %s, %s, %s, %s, %s",
+            push_topic,
+            reply_topic,
+            set_reply,
+            get_outbound,
+            set_outbound,
+        )
 
         if debug_wildcard:
             wildcard = user_wildcard_topic(user_id)
@@ -326,8 +371,15 @@ async def stream_telemetry(
                     for decoded in decode_envelope(bytes(payload), include_raw_payload_hex=True):
                         # Update stats BEFORE yielding so a caller that
                         # aborts mid-stream still has accurate counters.
+                        # Note: device-offline (code=-2) is checked FIRST
+                        # and is mutually exclusive with the other two
+                        # buckets so the diagnostic can rely on
+                        # device_offline_count being a clean count of
+                        # affirmative cloud-side offline reports.
                         if stats is not None and decoded.type_name == "UnroutableHeader":
-                            if decoded.is_cloud_ack():
+                            if decoded.is_device_offline():
+                                stats.device_offline_count += 1
+                            elif decoded.is_cloud_ack():
                                 stats.cloud_ack_count += 1
                             else:
                                 stats.unroutable_header_count += 1
@@ -376,8 +428,12 @@ async def _repolling_loop(
         except asyncio.CancelledError:
             raise
 
-        seq = int(time.time() * 1000) & 0x7FFFFFFF
-        payload = encode_latest_quotas_request(seq=seq)
+        # Hand the raw ms timestamp to the encoder; it applies the signed
+        # int32 wrap internally (matching upstream's protobufjs behavior).
+        seq_raw = int(time.time() * 1000)
+        payload = encode_latest_quotas_request(seq=seq_raw)
+        seq = seq_raw & 0xFFFFFFFF
+        seq = seq - 0x100000000 if seq >= 0x80000000 else seq
         try:
             await client.publish(publish_topic, payload, qos=_REQUEST_QOS)
         except aiomqtt.MqttError as exc:

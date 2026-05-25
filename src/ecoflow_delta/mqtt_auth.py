@@ -53,7 +53,10 @@ _CONSUMER_CERT_URL = "https://api.ecoflow.com/iot-auth/app/certification"
 
 # Mobile-app User-Agent headers. The backend appears tolerant of stale
 # version strings but rejects requests with no platform/version metadata
-# at all, so we send a plausible mid-2024 Android profile.
+# at all, so we send a plausible mid-2024 Android profile. The explicit
+# ``user-agent`` matches upstream's ``okhttp/3.14.9`` — without it httpx
+# defaults to ``python-httpx/<ver>`` which is a more obvious "this is not
+# the mobile app" signal that some EcoFlow edges may eventually flag.
 _CONSUMER_LOGIN_HEADERS = {
     "lang": "de-de",
     "platform": "android",
@@ -61,6 +64,7 @@ _CONSUMER_LOGIN_HEADERS = {
     "version": "4.1.2.02",
     "phonemodel": "SM-X200",
     "content-type": "application/json",
+    "user-agent": "okhttp/3.14.9",
 }
 
 # Defaults for the MQTT broker URL/port — overridden by the cert response,

@@ -22,6 +22,7 @@ from collections.abc import Iterator
 import pytest
 
 from ecoflow_delta.cli import _configure_debug_logging, _format_timeout_diagnostic
+from ecoflow_delta.client import WakeProbeResult
 from ecoflow_delta.mqtt_client import StreamStats
 
 # Loggers the debug-mode setup is supposed to touch. Kept in sync with
@@ -207,3 +208,88 @@ class TestFormatTimeoutDiagnostic:
         assert "2 were unroutable headers" in msg
         # The IDLE-cloud-side text is NOT used in this mixed case.
         assert "IDLE cloud-side" not in msg
+
+    def test_reports_device_offline_when_only_code_dash_two_seen(self) -> None:
+        # Path 2 (new): broker sent ONLY code=-2 envelopes. This is
+        # upstream's documented offline path. Surface "OFFLINE" with
+        # the count, and don't use the "IDLE cloud-side" wording (that
+        # wording belongs to the cloud-ACK case, which is a different
+        # failure mode — the cloud heard us but didn't take a position).
+        stats = StreamStats(request_published=True)
+        stats.topic_counts = Counter({"/app/9999/SN/thing/property/get_reply": 2})
+        stats.device_offline_count = 2
+
+        msg = _format_timeout_diagnostic("P351ZAH4PGCJ0425", 30.0, stats)
+
+        assert "OFFLINE" in msg
+        assert "code=-2" in msg
+        assert "P351ZAH4PGCJ0425" in msg
+        # The IDLE-cloud-side text is NOT used here — that's a
+        # different failure mode.
+        assert "IDLE cloud-side" not in msg
+        # Suggests a sensible next step (power-cycle / wait).
+        assert "Power-cycle" in msg or "reconnect" in msg
+
+    def test_mixed_offline_and_acks_falls_into_general_path(self) -> None:
+        # If we saw BOTH code=-2 markers AND cloud-acks, the specific
+        # "OFFLINE" path is too strong a claim. Fall through to the
+        # general diagnostic which reports both counts.
+        stats = StreamStats(request_published=True)
+        stats.topic_counts = Counter({"/app/9999/SN/thing/property/get_reply": 3})
+        stats.device_offline_count = 1
+        stats.cloud_ack_count = 2
+
+        msg = _format_timeout_diagnostic("SN", 5.0, stats)
+
+        # General path: mentions all three subcounters and the totals.
+        assert "3 message" in msg
+        assert "1 were device-offline" in msg
+        assert "2 were cloud-ACK envelopes" in msg
+        # Neither of the specific-path strings appears.
+        assert "OFFLINE" not in msg.split(".")[1] if "OFFLINE" in msg else True
+        # More robust: the specific-path lead "is OFFLINE (cloud reports" is absent.
+        assert "is OFFLINE (cloud reports" not in msg
+        assert "IDLE cloud-side" not in msg
+
+    def test_appends_recent_wake_probe_results_when_provided(self) -> None:
+        # The wake-probe diagnostic line surfaces the latest probe
+        # outcome(s) so the user can correlate "we just probed" with
+        # "the broker still says offline."
+        stats = StreamStats(request_published=True)
+        probes = [
+            WakeProbeResult(succeeded=False, code="2010", message="x", latency_ms=120.4),
+            WakeProbeResult(succeeded=False, code="2010", message="x", latency_ms=98.7),
+        ]
+        msg = _format_timeout_diagnostic("SN", 30.0, stats, probes)
+
+        # Both probes appear because we only cap at 3.
+        assert "wake-probe result" in msg
+        assert "http_ok=False" in msg
+        assert "code=2010" in msg
+        assert "120ms" in msg
+        assert "99ms" in msg  # 98.7 rounds to 99
+
+    def test_omits_wake_probe_section_when_history_empty(self) -> None:
+        # If the user didn't enable --wake-probe, the history is empty
+        # and the diagnostic must NOT mention wake probes at all (no
+        # spurious "Recent wake-probe result(s):" with nothing after).
+        stats = StreamStats(request_published=True)
+        msg = _format_timeout_diagnostic("SN", 30.0, stats, [])
+        assert "wake-probe" not in msg
+
+    def test_caps_wake_probe_summary_to_last_three(self) -> None:
+        # An hour-long run could accumulate dozens of probes. Show only
+        # the last three so the diagnostic stays readable; earlier ones
+        # are already in the INFO log.
+        stats = StreamStats(request_published=True)
+        probes = [
+            WakeProbeResult(succeeded=False, code=str(i), message="x", latency_ms=float(i))
+            for i in range(10)
+        ]
+        msg = _format_timeout_diagnostic("SN", 30.0, stats, probes)
+
+        # Probes 7, 8, 9 should appear; 0..6 should not.
+        for i in range(7, 10):
+            assert f"code={i}" in msg
+        for i in range(0, 7):
+            assert f"code={i}" not in msg

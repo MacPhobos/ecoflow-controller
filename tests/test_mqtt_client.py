@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 
+from ecoflow_delta.mqtt_auth import MqttCredentials
 from ecoflow_delta.mqtt_client import (
     StreamStats,
     _repolling_loop,
@@ -31,6 +32,8 @@ from ecoflow_delta.mqtt_client import (
     get_topic,
     property_topic,
     set_reply_topic,
+    set_topic,
+    stream_telemetry,
     user_wildcard_topic,
 )
 
@@ -66,6 +69,12 @@ class TestTopicHelpers:
         gr = get_reply_topic("9999", "SN1234")
         assert sr == "/app/9999/SN1234/thing/property/set_reply"
         assert sr != gr
+
+    def test_set_topic_matches_upstream_shape(self) -> None:
+        # ``/app/<userId>/<SN>/thing/property/set`` — outbound topic that
+        # upstream subscribes to. Confirm we mirror the URL exactly so
+        # the broker accepts the subscription with the same ACL.
+        assert set_topic("9999", "SN1234") == "/app/9999/SN1234/thing/property/set"
 
     def test_user_wildcard_topic_is_user_scoped(self) -> None:
         # The --debug wildcard MUST be /app/<userId>/# — broader scopes
@@ -114,6 +123,97 @@ class TestStreamStats:
         assert stats.unroutable_header_count == 0
         assert stats.repolls_published == 0
         assert stats.reauth_cycles == 0
+
+    def test_device_offline_count_defaults_to_zero(self) -> None:
+        # The new code=-2 counter must default to 0 so the diagnostic
+        # path's "did we see any offline markers?" check is reliable.
+        stats = StreamStats()
+        assert stats.device_offline_count == 0
+
+
+class TestStreamTelemetrySubscriptions:
+    """Verify the full 5-topic subscription matches upstream.
+
+    Upstream ``createSubscribeTopics`` in
+    ``foxthefox/ioBroker.ecoflow-mqtt/lib/ecoflow_utils.js`` lines 2556-2572
+    subscribes to all of:
+
+    * /app/<userId>/<SN>/thing/property/set
+    * /app/<userId>/<SN>/thing/property/set_reply
+    * /app/<userId>/<SN>/thing/property/get
+    * /app/<userId>/<SN>/thing/property/get_reply
+    * /app/device/property/<SN>
+
+    Our stream_telemetry must mirror that exactly. We don't open a real
+    MQTT socket here — we monkeypatch ``open_mqtt_client`` to yield a
+    fake client and inspect the captured ``.subscribe`` calls.
+    """
+
+    def test_all_five_per_device_topics_are_subscribed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        subscribed: list[str] = []
+        published: list[tuple[str, bytes, int]] = []
+
+        class _FakeMessages:
+            def __aiter__(self) -> Any:
+                return self
+
+            async def __anext__(self) -> Any:
+                # Force the stream loop to exit after subscribe/publish
+                # so the test doesn't hang.
+                raise StopAsyncIteration
+
+        class _FakeClient:
+            messages = _FakeMessages()
+
+            async def subscribe(self, topic: str) -> None:
+                subscribed.append(topic)
+
+            async def publish(self, topic: str, payload: bytes, qos: int = 0) -> None:
+                published.append((topic, bytes(payload), qos))
+
+        class _FakeCtx:
+            async def __aenter__(self) -> _FakeClient:
+                return _FakeClient()
+
+            async def __aexit__(self, *args: Any) -> None:
+                pass
+
+        def fake_open_mqtt_client(credentials: MqttCredentials) -> _FakeCtx:
+            return _FakeCtx()
+
+        monkeypatch.setattr("ecoflow_delta.mqtt_client.open_mqtt_client", fake_open_mqtt_client)
+
+        creds = MqttCredentials(
+            host="x",
+            port=1,
+            protocol="mqtts",
+            username="u",
+            password="p",
+            user_id="9999",
+        )
+
+        async def runner() -> None:
+            stream = stream_telemetry(creds, "SN1234")
+            async for _ in stream:  # pragma: no cover — fake yields nothing
+                break
+
+        asyncio.run(runner())
+
+        # The five per-device topics, in subscribe order. The order
+        # matters less than the SET being correct, but we pin it so a
+        # future refactor that accidentally drops one fails loudly.
+        expected = {
+            "/app/device/property/SN1234",
+            "/app/9999/SN1234/thing/property/get_reply",
+            "/app/9999/SN1234/thing/property/set_reply",
+            "/app/9999/SN1234/thing/property/get",
+            "/app/9999/SN1234/thing/property/set",
+        }
+        assert set(subscribed) == expected
+        # And the publish path is still wired up to the /get topic.
+        assert any(t == "/app/9999/SN1234/thing/property/get" for t, _, _ in published)
 
 
 class _FakeMqttClient:

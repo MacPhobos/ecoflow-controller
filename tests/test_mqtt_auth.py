@@ -121,6 +121,12 @@ class TestGetMqttCredentials:
         assert login_req.headers["platform"] == "android"
         assert "version" in login_req.headers
         assert "phonemodel" in login_req.headers
+        # Upstream sets the User-Agent to okhttp/3.14.9 explicitly so we
+        # don't show up to EcoFlow's edge as ``python-httpx/<ver>``. Pin
+        # the value so a future refactor that drops the header gets
+        # caught here (the field is the most likely lever EcoFlow uses
+        # for "is this the real app").
+        assert login_req.headers["user-agent"] == "okhttp/3.14.9"
 
         # Body — password must be base64(utf8(plaintext)), NOT hashed.
         body = json.loads(login_req.content)

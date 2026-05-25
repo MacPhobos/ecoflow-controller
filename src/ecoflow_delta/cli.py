@@ -9,6 +9,7 @@ and is independently tested.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -23,7 +24,7 @@ from rich.console import Console
 from rich.table import Table
 
 from . import store
-from .client import EcoFlowClient
+from .client import EcoFlowClient, WakeProbeResult, iot_open_wake_probe
 from .config import Settings
 from .errors import EcoFlowAPIError, EcoFlowError
 from .models import EcoFlowDevice, normalize_status
@@ -443,6 +444,25 @@ def mqtt_status(
             "--continuous to be useful."
         ),
     ),
+    wake_probe: bool = typer.Option(
+        False,
+        "--wake-probe",
+        help=(
+            "EXPERIMENTAL: before MQTT connect (and periodically when "
+            "--continuous), issue a developer-key-signed GET to "
+            "/iot-open/sign/device/quota/all. The DELTA 3 Plus returns 422 "
+            "for this endpoint, but the call itself may serve as a wake-up "
+            "signal cloud-side. Log latency + code for each probe."
+        ),
+    ),
+    wake_interval: float = typer.Option(
+        120.0,
+        "--wake-interval",
+        help=(
+            "Seconds between wake probes inside the --continuous loop. "
+            "Ignored unless --wake-probe is set. Default: 120s."
+        ),
+    ),
     raw: bool = typer.Option(
         False,
         "--raw",
@@ -493,6 +513,7 @@ def mqtt_status(
     try:
         asyncio.run(
             _run_mqtt_status(
+                settings=settings,
                 email=email,
                 password=password,
                 device_sn=sn,
@@ -502,6 +523,8 @@ def mqtt_status(
                 debug=debug,
                 poll_interval=resolved_poll_interval,
                 reauth_interval=reauth_interval,
+                wake_probe_enabled=wake_probe,
+                wake_interval=wake_interval,
             )
         )
     except EcoFlowError as exc:
@@ -521,6 +544,7 @@ _REAUTH_BACKOFF_BASE_SECONDS = 1.0
 
 async def _run_mqtt_status(
     *,
+    settings: Settings,
     email: str,
     password: str,
     device_sn: str,
@@ -530,6 +554,8 @@ async def _run_mqtt_status(
     debug: bool,
     poll_interval: float = 0.0,
     reauth_interval: float = 0.0,
+    wake_probe_enabled: bool = False,
+    wake_interval: float = 120.0,
 ) -> None:
     """Authenticate, subscribe, and pretty-print decoded telemetry.
 
@@ -546,12 +572,24 @@ async def _run_mqtt_status(
     flow each cycle. The first cycle still respects ``timeout``;
     subsequent cycles do not (the user has already proven the
     auth/subscribe path works).
+
+    When ``wake_probe_enabled`` is true, we fire an IoT Open
+    ``/quota/all`` GET against ``device_sn`` before the MQTT connect and
+    (in continuous mode) every ``wake_interval`` seconds inside the loop.
+    Each probe result is appended to ``wake_probe_history`` and logged.
     """
     stats = StreamStats()
+    wake_probe_history: list[WakeProbeResult] = []
+
+    # Probe ONCE before any MQTT activity — testable on its own without
+    # --continuous, which the user explicitly asked for.
+    if wake_probe_enabled:
+        _do_wake_probe(settings, device_sn, wake_probe_history, label="initial")
 
     if reauth_interval <= 0:
         # Single-session mode: one auth, one stream, one timeout window.
         await _run_one_session(
+            settings=settings,
             email=email,
             password=password,
             device_sn=device_sn,
@@ -562,6 +600,9 @@ async def _run_mqtt_status(
             poll_interval=poll_interval,
             stats=stats,
             first_session=True,
+            wake_probe_enabled=wake_probe_enabled,
+            wake_interval=wake_interval,
+            wake_probe_history=wake_probe_history,
         )
         return
 
@@ -569,9 +610,19 @@ async def _run_mqtt_status(
     # loop never exits voluntarily; the user kills it with Ctrl-C.
     first_session = True
     while True:
+        # Probe again before each re-auth cycle so any potential wake
+        # effect is fresh entering the new session.
+        if wake_probe_enabled and not first_session:
+            _do_wake_probe(
+                settings,
+                device_sn,
+                wake_probe_history,
+                label=f"pre-reauth-{stats.reauth_cycles + 1}",
+            )
         try:
             await asyncio.wait_for(
                 _run_one_session(
+                    settings=settings,
                     email=email,
                     password=password,
                     device_sn=device_sn,
@@ -582,6 +633,9 @@ async def _run_mqtt_status(
                     poll_interval=poll_interval,
                     stats=stats,
                     first_session=first_session,
+                    wake_probe_enabled=wake_probe_enabled,
+                    wake_interval=wake_interval,
+                    wake_probe_history=wake_probe_history,
                 ),
                 timeout=reauth_interval,
             )
@@ -605,6 +659,7 @@ async def _run_mqtt_status(
 
 async def _run_one_session(
     *,
+    settings: Settings,
     email: str,
     password: str,
     device_sn: str,
@@ -615,6 +670,9 @@ async def _run_one_session(
     poll_interval: float,
     stats: StreamStats,
     first_session: bool,
+    wake_probe_enabled: bool = False,
+    wake_interval: float = 120.0,
+    wake_probe_history: list[WakeProbeResult] | None = None,
 ) -> None:
     """Run one MQTT session: auth, connect, subscribe, stream.
 
@@ -628,7 +686,15 @@ async def _run_one_session(
     capped at 60s — a transient EcoFlow API hiccup shouldn't kill a
     long-running poller, but we also shouldn't hammer the API on a
     persistent failure.
+
+    When ``wake_probe_enabled`` is set AND ``continuous`` is set, a
+    background task fires an IoT Open wake probe every
+    ``wake_interval`` seconds for the duration of this session. The
+    initial probe happens upstream in :func:`_run_mqtt_status` so a
+    single-shot ``--wake-probe`` (no ``--continuous``) still works.
     """
+    if wake_probe_history is None:
+        wake_probe_history = []
     _console.print(f"[dim]authenticating as {email}…[/dim]")
     creds = await _authenticate_with_backoff(email, password)
     _console.print(f"[dim]connecting to {creds.url()} (user_id={creds.user_id})…[/dim]")
@@ -653,6 +719,18 @@ async def _run_one_session(
         on_raw_message=_log_raw if debug else None,
         poll_interval=poll_interval,
     )
+
+    # Background wake-probe task — only active when both flags are set.
+    # Single-shot ``--wake-probe`` (no --continuous) doesn't need this:
+    # the initial probe already ran in _run_mqtt_status before we got
+    # here.
+    wake_task: asyncio.Task[None] | None = None
+    if wake_probe_enabled and continuous and wake_interval > 0:
+        wake_task = asyncio.create_task(
+            _wake_probe_loop(settings, device_sn, wake_interval, wake_probe_history),
+            name=f"ecoflow-wake-probe-{device_sn}",
+        )
+
     try:
         first: DecodedMessage | None = None
         if first_session:
@@ -671,7 +749,9 @@ async def _run_one_session(
                         first = decoded
                         break
             except TimeoutError as exc:
-                raise EcoFlowError(_format_timeout_diagnostic(device_sn, timeout, stats)) from exc
+                raise EcoFlowError(
+                    _format_timeout_diagnostic(device_sn, timeout, stats, wake_probe_history)
+                ) from exc
 
             if first is None:
                 raise EcoFlowError("MQTT stream ended before any telemetry was received")
@@ -689,6 +769,10 @@ async def _run_one_session(
                 continue
             _print_decoded(decoded, raw=raw)
     finally:
+        if wake_task is not None:
+            wake_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await wake_task
         # Close the async generator so the MQTT context exits cleanly
         # (sends DISCONNECT, releases the TLS socket).
         await stream.aclose()
@@ -720,15 +804,100 @@ async def _authenticate_with_backoff(email: str, password: str) -> Any:
             delay = min(delay * 2.0, _REAUTH_BACKOFF_CAP_SECONDS)
 
 
+def _do_wake_probe(
+    settings: Settings,
+    device_sn: str,
+    history: list[WakeProbeResult],
+    *,
+    label: str,
+) -> WakeProbeResult:
+    """Run a single wake probe synchronously and log the result.
+
+    Called from the synchronous main flow and from the async background
+    loop (which schedules it via ``run_in_executor`` — we keep this
+    function sync because :func:`iot_open_wake_probe` itself is sync).
+
+    ``label`` is a short tag (e.g. ``"initial"``, ``"pre-reauth-2"``,
+    ``"loop"``) that helps the user correlate INFO-log lines with where
+    in the lifecycle the probe ran.
+    """
+    result = iot_open_wake_probe(settings, device_sn)
+    history.append(result)
+    logger.info(
+        "wake-probe[%s]: http_ok=%s code=%r latency=%.0fms msg=%r",
+        label,
+        result.succeeded,
+        result.code,
+        result.latency_ms,
+        result.message,
+    )
+    # Surface to stdout as well so users running without --debug still
+    # see the probe result. Keep the line short.
+    _console.print(
+        f"[dim]wake-probe[{label}]: http_ok={result.succeeded} "
+        f"code={result.code} latency={result.latency_ms:.0f}ms[/dim]"
+    )
+    return result
+
+
+async def _wake_probe_loop(
+    settings: Settings,
+    device_sn: str,
+    interval: float,
+    history: list[WakeProbeResult],
+) -> None:
+    """Background async loop firing one wake probe every ``interval``.
+
+    The probe itself is synchronous httpx; we offload it to the default
+    executor so it doesn't block the event loop (the EcoFlow API has
+    been observed to occasionally take 1-2 seconds to respond, which
+    would otherwise stall the MQTT stream pump).
+
+    Cancellation is the documented exit path.
+    """
+    cycle = 0
+    while True:
+        try:
+            await asyncio.sleep(interval)
+        except asyncio.CancelledError:
+            raise
+        cycle += 1
+        loop = asyncio.get_running_loop()
+        label = f"loop-{cycle}"  # bind eagerly so the lambda closure is safe
+        try:
+            await loop.run_in_executor(
+                None,
+                lambda label=label: _do_wake_probe(settings, device_sn, history, label=label),
+            )
+        except Exception as exc:  # pragma: no cover — _do_wake_probe shouldn't raise
+            # _do_wake_probe is supposed to catch everything; if it
+            # doesn't, log and keep looping rather than killing the task.
+            logger.warning("wake-probe loop iteration %d raised unexpectedly: %s", cycle, exc)
+
+
 def _print_unroutable_header(decoded: DecodedMessage) -> None:
     """Render an unroutable Header in --debug mode.
 
-    Cloud ACKs (cmd_func=0, cmd_id=0, only seq populated) are visually
-    distinct — they're the broker's "got it, device is idle" reply and
-    most of the time they're what the user is looking at. Non-ACK
-    unroutables (real but unrouted cmd_func/cmd_id) get a slightly
-    louder presentation so they stand out as "maybe new firmware".
+    Three visual classes:
+
+    * Device-offline (``code=='-2'``) — the broker is affirmatively
+      saying the device is offline cloud-side. Rendered as a one-line
+      red note. This is the single most important diagnostic — it
+      pinpoints the failure mode exactly.
+    * Cloud ACKs (cmd_func=0, cmd_id=0, only seq populated) — the
+      broker's content-free "got it" envelope. One dim line so it
+      doesn't crowd the screen on a busy idle device.
+    * Other unroutables (real but unrouted cmd_func/cmd_id) — a small
+      yellow table so they stand out as "maybe new firmware, look
+      closer".
     """
+    if decoded.is_device_offline():
+        seq_str = str(decoded.seq) if decoded.seq is not None else "?"
+        _err_console.print(
+            f"[yellow]<- device offline (cloud reports code=-2, seq={seq_str})[/yellow]"
+        )
+        return
+
     if decoded.is_cloud_ack():
         seq_str = str(decoded.seq) if decoded.seq is not None else "?"
         _err_console.print(
@@ -750,21 +919,29 @@ def _print_unroutable_header(decoded: DecodedMessage) -> None:
     _err_console.print(table)
 
 
-def _format_timeout_diagnostic(device_sn: str, timeout: float, stats: StreamStats) -> str:
+def _format_timeout_diagnostic(
+    device_sn: str,
+    timeout: float,
+    stats: StreamStats,
+    wake_probes: list[WakeProbeResult] | None = None,
+) -> str:
     """Build a one-paragraph error message with what (if anything) we saw.
 
     The old "timed out after 30s" message is true but unhelpful — it
     can't distinguish:
 
     * "broker is unreachable" (ZERO messages),
-    * "broker is acking but device is idle" (only cloud_ack envelopes),
+    * "broker affirmatively reports device offline" (code=-2 envelopes),
+    * "broker is acking but device is idle" (only cloud_ack envelopes,
+      no code=-2),
     * "broker is chatty on topics/inners we don't decode" (some
       unroutable headers, none routable),
     * "broker pushed routable data but no telemetry surfaced before the
       timeout" (rare; usually a decode bug, not a cloud bug).
 
-    Surface the per-topic counters, ACK count, and publish-success flag
-    so the user can tell those cases apart at a glance.
+    Surface the per-topic counters, ACK count, offline count, publish-
+    success flag, and (if provided) the last few IoT Open wake-probe
+    results so the user can tell those cases apart at a glance.
     """
     parts: list[str] = [
         f"timed out after {timeout:g}s waiting for telemetry for device {device_sn}.",
@@ -785,8 +962,29 @@ def _format_timeout_diagnostic(device_sn: str, timeout: float, stats: StreamStat
             "the unit as offline, MQTT cannot return live data: power on / wake the "
             "device and retry."
         )
-    elif stats.cloud_ack_count > 0 and stats.unroutable_header_count == 0:
-        # Path 2: broker acked with the minimal "device is idle" envelope.
+    elif (
+        stats.device_offline_count > 0
+        and stats.cloud_ack_count == 0
+        and stats.unroutable_header_count == 0
+    ):
+        # Path 2: broker affirmatively reports the device offline
+        # cloud-side. This is upstream's documented "code=-2" path. The
+        # device is reachable to the cloud (we're getting responses) but
+        # the cloud is telling us it's not currently online.
+        parts.append(
+            f"device {device_sn} is OFFLINE (cloud reports code=-2). The EcoFlow "
+            f"broker responded to our latestQuotas request with "
+            f"{stats.device_offline_count} offline-marker envelope(s) and no telemetry. "
+            "This is upstream's documented offline path (ecoflow_utils.js:318-322): "
+            "the cloud has lost contact with the unit. "
+            "Power-cycle the device or wait for it to reconnect, then retry."
+        )
+    elif (
+        stats.cloud_ack_count > 0
+        and stats.unroutable_header_count == 0
+        and stats.device_offline_count == 0
+    ):
+        # Path 3: broker acked with the minimal "device is idle" envelope.
         # This is the empirical 7-byte-ACK case — surface it explicitly
         # so the user knows the cloud heard our request and chose not to
         # forward it to the device. The fix is to wake the official app
@@ -803,7 +1001,7 @@ def _format_timeout_diagnostic(device_sn: str, timeout: float, stats: StreamStat
             "uv run ecoflow mqtt-status --continuous --reauth-interval 600 --debug"
         )
     else:
-        # Path 3: messages arrived but none decoded to routable inners.
+        # Path 4: messages arrived but none decoded to routable inners.
         # Either we saw non-ACK unroutables (new firmware messages?) or
         # the broker is delivering on a topic we don't decode at all.
         top = stats.topic_counts.most_common(5)
@@ -812,6 +1010,9 @@ def _format_timeout_diagnostic(device_sn: str, timeout: float, stats: StreamStat
         if stats.cloud_ack_count > 0:
             # Mixed case: some cloud-acks AND some other unroutables.
             ack_note = f" {stats.cloud_ack_count} were cloud-ACK envelopes;"
+        offline_note = ""
+        if stats.device_offline_count > 0:
+            offline_note = f" {stats.device_offline_count} were device-offline (code=-2) markers;"
         unroutable_note = ""
         if stats.unroutable_header_count > 0:
             unroutable_note = (
@@ -821,10 +1022,20 @@ def _format_timeout_diagnostic(device_sn: str, timeout: float, stats: StreamStat
         parts.append(
             f"Broker delivered {stats.total_messages} message(s) on "
             f"{len(stats.topic_counts)} topic(s): {summary}."
-            f"{ack_note}{unroutable_note} "
+            f"{ack_note}{offline_note}{unroutable_note} "
             "None decoded to a routable inner message. Re-run with --debug to log "
             "every topic + byte length."
         )
+
+    # If --wake-probe was active, surface the most recent probe result(s).
+    # We cap at three so the diagnostic stays readable; the rest already
+    # logged to INFO as they happened.
+    if wake_probes:
+        recent = wake_probes[-3:]
+        rendered = "; ".join(
+            f"http_ok={p.succeeded} code={p.code} latency={p.latency_ms:.0f}ms" for p in recent
+        )
+        parts.append(f"Recent wake-probe result(s): {rendered}.")
 
     return " ".join(parts)
 
