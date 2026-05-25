@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help install sync lock run test test-cov lint format format-check typecheck check fix clean build
+.PHONY: help install sync lock run test test-cov lint format format-check typecheck check fix clean build proto-gen
 
 help: ## Print available targets with descriptions
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-16s %s\n", $$1, $$2}'
@@ -48,3 +48,13 @@ clean: ## Remove build artifacts and caches
 
 build: ## Build distribution packages (uv build)
 	uv build
+
+# Regenerate the protobuf bindings used by the MQTT decode pipeline.
+# Sources live in src/ecoflow_delta/proto/*.proto; outputs are *_pb2.py files
+# in the same directory. The generated files are committed so the package
+# works without a protoc toolchain present at install time.
+PROTO_DIR := src/ecoflow_delta/proto
+PROTO_SRCS := $(PROTO_DIR)/envelope.proto $(PROTO_DIR)/delta3plus.proto
+
+proto-gen: ## Regenerate *_pb2.py from the .proto schemas
+	uv run python -m grpc_tools.protoc -I $(PROTO_DIR) --python_out=$(PROTO_DIR) $(PROTO_SRCS)
