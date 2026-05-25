@@ -10,8 +10,12 @@ It is intentionally not:
 
 - A dashboard.
 - A control plane. There are no commands that change device state.
-- A Home Assistant / ioBroker / MQTT bridge.
+- A Home Assistant / ioBroker bridge.
 - A general "EcoFlow SDK".
+
+It *does* speak EcoFlow's consumer-app MQTT broker for live telemetry on
+models like the DELTA 3 Plus where EcoFlow has blocked the REST quota
+endpoint — see `mqtt-status` below.
 
 ## Purpose
 
@@ -41,7 +45,6 @@ v1 is read-only:
 
 - No control commands (no `setAcOutput`, `setChargeLimit`, etc.).
 - No web UI or HTTP server.
-- No streaming/realtime feed (MQTT is not used).
 - No Home Assistant or ioBroker integration.
 - No multi-account / multi-tenant abstraction.
 
@@ -145,6 +148,75 @@ Idempotent.
 ```bash
 uv run ecoflow init-db
 ```
+
+### `mqtt-status`
+
+Fetch live telemetry via the consumer-app MQTT broker. The DELTA 3 Plus
+(D361 series) blocks the IoT Open API `/quota/all` endpoint, so MQTT is
+currently the only path to live data for that model.
+
+```bash
+uv run ecoflow mqtt-status                        # one-shot, default 30s timeout
+uv run ecoflow mqtt-status --continuous           # stream until Ctrl+C
+uv run ecoflow mqtt-status --debug                # wire-level visibility
+```
+
+Requires `ECOFLOW_CONSUMER_EMAIL` and `ECOFLOW_CONSUMER_PASSWORD` in
+`.env` (the same credentials the official EcoFlow mobile app uses, not
+the developer Access/Secret key pair).
+
+## MQTT telemetry behavior
+
+EcoFlow's cloud only pushes live telemetry while it considers a device
+"active." Active state is bound to the official EcoFlow mobile app's
+authenticated session and persists for roughly **15 minutes** after the
+app is closed. While the device is active, `mqtt-status` returns full
+state in <100ms. While idle, the broker acknowledges our `latestQuotas`
+requests with a minimal envelope (~7 bytes, no payload) — surfaced as
+an `UnroutableHeader` whose `is_cloud_ack()` predicate returns True.
+
+To get telemetry right now: **open the EcoFlow app once**, then run
+`mqtt-status`. The 15-minute active window starts from when you close
+the app.
+
+For long-running collection, mirror upstream's 5-minute poll cadence:
+
+```bash
+uv run ecoflow mqtt-status --continuous --poll-interval 300
+```
+
+`--poll-interval` defaults to `300` (5 minutes) when `--continuous` is
+set, and `0` (one-shot, no re-publish) otherwise. Pass `0` to disable
+re-publishing explicitly.
+
+To test whether a **fresh authentication cycle** re-activates an idle
+device autonomously (this is the open experimental question — we don't
+yet know if it works), use `--reauth-interval`:
+
+```bash
+uv run ecoflow mqtt-status --continuous --poll-interval 300 --reauth-interval 600 --debug
+```
+
+`--reauth-interval` is experimental and may be removed once we
+understand whether it helps. Every N seconds it cleanly disconnects,
+re-runs the consumer auth flow with fresh credentials, reconnects, and
+resumes streaming. Auth failures are retried with exponential backoff
+capped at 60s.
+
+In `--debug` mode, the CLI:
+
+* Subscribes to the `/app/<userId>/#` wildcard to see every message
+  the broker delivers for your account.
+* Logs every incoming topic + byte length to stderr.
+* Renders unroutable headers (including cloud-ACK envelopes) as
+  separate visual blocks so you can tell "broker is silent" from
+  "broker is acking but device is idle" at a glance.
+
+When `mqtt-status` times out without receiving routable telemetry, the
+error message names the specific failure mode it detected: "broker
+delivered ZERO messages" (device offline), "device is IDLE cloud-side"
+(broker acked but didn't forward), or "broker delivered N message(s)
+on K topic(s)" (mixed / unknown).
 
 ## Field normalization notes
 
