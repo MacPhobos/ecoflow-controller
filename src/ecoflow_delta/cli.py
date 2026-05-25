@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,7 +28,7 @@ from .config import Settings
 from .errors import EcoFlowAPIError, EcoFlowError
 from .models import EcoFlowDevice, normalize_status
 from .mqtt_auth import get_mqtt_credentials
-from .mqtt_client import stream_telemetry
+from .mqtt_client import StreamStats, stream_telemetry
 from .mqtt_decode import DecodedMessage
 
 app = typer.Typer(
@@ -356,6 +358,41 @@ def init_db() -> None:
 # ---------------------------------------------------------------------------
 
 
+# Loggers that --debug surfaces. ``ecoflow_delta`` covers our own
+# mqtt_client.py / mqtt_decode.py log lines; ``mqtt`` is the default
+# logger aiomqtt's Client wires into paho-mqtt (verified via inspection
+# of .venv/.../aiomqtt/client.py — ``MQTT_LOGGER = getLogger("mqtt")``).
+# ``paho.mqtt.client`` is included defensively in case aiomqtt or paho
+# changes the wiring in a future release.
+_DEBUG_LOGGER_NAMES: tuple[str, ...] = ("ecoflow_delta", "mqtt", "paho.mqtt.client")
+
+
+def _configure_debug_logging() -> None:
+    """Route the relevant loggers to stderr at DEBUG level.
+
+    Called from the --debug flag path. We attach handlers to specific
+    named loggers rather than the root logger so we don't accidentally
+    drag in chatty unrelated libraries (httpx, asyncio, etc.).
+
+    Idempotent: re-invoking it doesn't pile up duplicate handlers, which
+    matters if a future caller wires --debug from a long-running process.
+    """
+    handler = logging.StreamHandler(stream=sys.stderr)
+    handler.setLevel(logging.DEBUG)
+    handler.setFormatter(logging.Formatter("[%(asctime)s] %(name)s %(levelname)s: %(message)s"))
+    # Tag the handler so we can deduplicate on re-invocation.
+    handler.set_name("ecoflow-mqtt-debug")
+
+    for name in _DEBUG_LOGGER_NAMES:
+        target = logging.getLogger(name)
+        target.setLevel(logging.DEBUG)
+        already_attached = any(h.get_name() == "ecoflow-mqtt-debug" for h in target.handlers)
+        if not already_attached:
+            target.addHandler(handler)
+        # Don't bubble to root — keeps the stderr output focused.
+        target.propagate = False
+
+
 @app.command("mqtt-status")
 def mqtt_status(
     device_sn: str | None = typer.Option(
@@ -378,6 +415,15 @@ def mqtt_status(
         "--raw",
         help="Print every decoded field instead of the curated summary.",
     ),
+    debug: bool = typer.Option(
+        False,
+        "--debug",
+        help=(
+            "Enable wire-level debug: subscribe to /app/<userId>/# wildcard, "
+            "log every incoming topic + byte length, and surface aiomqtt's "
+            "internal logger to stderr."
+        ),
+    ),
 ) -> None:
     """Fetch live telemetry via MQTT for a DELTA 3 Plus (D361 series).
 
@@ -393,6 +439,9 @@ def mqtt_status(
     except EcoFlowError as exc:
         raise _fail(str(exc)) from exc
 
+    if debug:
+        _configure_debug_logging()
+
     try:
         asyncio.run(
             _run_mqtt_status(
@@ -402,6 +451,7 @@ def mqtt_status(
                 timeout=timeout,
                 continuous=continuous,
                 raw=raw,
+                debug=debug,
             )
         )
     except EcoFlowError as exc:
@@ -420,6 +470,7 @@ async def _run_mqtt_status(
     timeout: float,
     continuous: bool,
     raw: bool,
+    debug: bool,
 ) -> None:
     """Authenticate, subscribe, and pretty-print decoded telemetry.
 
@@ -435,16 +486,26 @@ async def _run_mqtt_status(
     creds = await get_mqtt_credentials(email, password)
     _console.print(f"[dim]connecting to {creds.url()} (user_id={creds.user_id})…[/dim]")
 
-    stream = stream_telemetry(creds, device_sn)
+    stats = StreamStats()
+
+    def _log_raw(topic: str, payload_len: int) -> None:
+        # Only routed via stream_telemetry when debug is on, so no need
+        # to gate inside the closure.
+        _err_console.print(f"[dim]<- {topic} ({payload_len} bytes)[/dim]")
+
+    stream = stream_telemetry(
+        creds,
+        device_sn,
+        debug_wildcard=debug,
+        stats=stats,
+        on_raw_message=_log_raw if debug else None,
+    )
     try:
         try:
             async with asyncio.timeout(timeout):
                 first = await stream.__anext__()
         except TimeoutError as exc:
-            raise EcoFlowError(
-                f"timed out after {timeout}s waiting for telemetry on "
-                f"/app/device/property/{device_sn}"
-            ) from exc
+            raise EcoFlowError(_format_timeout_diagnostic(device_sn, timeout, stats)) from exc
         except StopAsyncIteration as exc:  # broker disconnected before any data
             raise EcoFlowError("MQTT stream ended before any telemetry was received") from exc
 
@@ -460,6 +521,47 @@ async def _run_mqtt_status(
         # Close the async generator so the MQTT context exits cleanly
         # (sends DISCONNECT, releases the TLS socket).
         await stream.aclose()
+
+
+def _format_timeout_diagnostic(device_sn: str, timeout: float, stats: StreamStats) -> str:
+    """Build a one-paragraph error message with what (if anything) we saw.
+
+    The old "timed out after 30s" message is true but unhelpful — it
+    can't distinguish "broker is unreachable", "broker is talking to us
+    on topics we don't recognize", and "device is offline so nothing
+    flows even though our subscription works". Surface the per-topic
+    counters and the publish-success flag so the user can tell those
+    cases apart at a glance.
+    """
+    parts: list[str] = [
+        f"timed out after {timeout:g}s waiting for telemetry for device {device_sn}.",
+    ]
+
+    if stats.request_published:
+        parts.append("latestQuotas request was published successfully.")
+    else:
+        parts.append("latestQuotas request was NOT published (publish call failed).")
+
+    if stats.total_messages == 0:
+        parts.append(
+            "Broker delivered ZERO messages during the wait — the connection may be "
+            "subscribed but the cloud has nothing to send. If `ecoflow devices` shows "
+            "the unit as offline, MQTT cannot return live data: power on / wake the "
+            "device and retry."
+        )
+    else:
+        # Show the top 5 topics. In practice the EcoFlow broker emits
+        # very few distinct topics per user so 5 is more than enough.
+        top = stats.topic_counts.most_common(5)
+        summary = ", ".join(f"{t}={n}" for t, n in top)
+        parts.append(
+            f"Broker delivered {stats.total_messages} message(s) on "
+            f"{len(stats.topic_counts)} topic(s): {summary}. "
+            "None decoded to a routable inner message. Re-run with --debug to log "
+            "every topic + byte length."
+        )
+
+    return " ".join(parts)
 
 
 def _print_decoded(decoded: DecodedMessage, *, raw: bool) -> None:
