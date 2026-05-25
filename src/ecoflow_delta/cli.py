@@ -8,6 +8,7 @@ and is independently tested.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -24,6 +25,9 @@ from .client import EcoFlowClient
 from .config import Settings
 from .errors import EcoFlowAPIError, EcoFlowError
 from .models import EcoFlowDevice, normalize_status
+from .mqtt_auth import get_mqtt_credentials
+from .mqtt_client import stream_telemetry
+from .mqtt_decode import DecodedMessage
 
 app = typer.Typer(
     help=(
@@ -345,6 +349,246 @@ def init_db() -> None:
     except EcoFlowError as exc:
         raise _fail(str(exc)) from exc
     _console.print(f"[green]initialized[/green] {settings.db_path}")
+
+
+# ---------------------------------------------------------------------------
+# mqtt-status
+# ---------------------------------------------------------------------------
+
+
+@app.command("mqtt-status")
+def mqtt_status(
+    device_sn: str | None = typer.Option(
+        None,
+        "--device-sn",
+        help="DELTA 3 Plus serial number. Defaults to ECOFLOW_DEFAULT_DEVICE_SN.",
+    ),
+    timeout: float = typer.Option(
+        30.0,
+        "--timeout",
+        help="Max seconds to wait for the first telemetry envelope.",
+    ),
+    continuous: bool = typer.Option(
+        False,
+        "--continuous",
+        help="Keep streaming until Ctrl+C. Otherwise exit after the first envelope.",
+    ),
+    raw: bool = typer.Option(
+        False,
+        "--raw",
+        help="Print every decoded field instead of the curated summary.",
+    ),
+) -> None:
+    """Fetch live telemetry via MQTT for a DELTA 3 Plus (D361 series).
+
+    This complements the REST ``status`` command. For DELTA 3 Plus units
+    EcoFlow has blocked the REST quota endpoint, so MQTT is the only path
+    to live data. The RIVER 2 Pro still works on REST — use ``status`` for
+    it.
+    """
+    settings = Settings()
+    sn = _resolve_device_sn(settings, device_sn)
+    try:
+        email, password = settings.require_mqtt_credentials()
+    except EcoFlowError as exc:
+        raise _fail(str(exc)) from exc
+
+    try:
+        asyncio.run(
+            _run_mqtt_status(
+                email=email,
+                password=password,
+                device_sn=sn,
+                timeout=timeout,
+                continuous=continuous,
+                raw=raw,
+            )
+        )
+    except EcoFlowError as exc:
+        raise _fail(str(exc)) from exc
+    except KeyboardInterrupt:
+        # Ctrl-C in continuous mode is the documented exit path; print a
+        # newline so the user's shell prompt lands on its own line.
+        _console.print()
+
+
+async def _run_mqtt_status(
+    *,
+    email: str,
+    password: str,
+    device_sn: str,
+    timeout: float,
+    continuous: bool,
+    raw: bool,
+) -> None:
+    """Authenticate, subscribe, and pretty-print decoded telemetry.
+
+    Separated from the CLI command so it can be exercised in an event loop
+    without going through Typer's argument parsing — useful if someone
+    embeds the package as a library later.
+
+    The ``timeout`` value bounds *only* the wait for the first envelope.
+    Once one decoded message has been printed, the timeout is dropped so
+    ``--continuous`` runs indefinitely (Ctrl-C is the documented exit).
+    """
+    _console.print(f"[dim]authenticating as {email}…[/dim]")
+    creds = await get_mqtt_credentials(email, password)
+    _console.print(f"[dim]connecting to {creds.url()} (user_id={creds.user_id})…[/dim]")
+
+    stream = stream_telemetry(creds, device_sn)
+    try:
+        try:
+            async with asyncio.timeout(timeout):
+                first = await stream.__anext__()
+        except TimeoutError as exc:
+            raise EcoFlowError(
+                f"timed out after {timeout}s waiting for telemetry on "
+                f"/app/device/property/{device_sn}"
+            ) from exc
+        except StopAsyncIteration as exc:  # broker disconnected before any data
+            raise EcoFlowError("MQTT stream ended before any telemetry was received") from exc
+
+        _print_decoded(first, raw=raw)
+
+        if not continuous:
+            return
+
+        # Unbounded loop until Ctrl-C / broker disconnect.
+        async for decoded in stream:
+            _print_decoded(decoded, raw=raw)
+    finally:
+        # Close the async generator so the MQTT context exits cleanly
+        # (sends DISCONNECT, releases the TLS socket).
+        await stream.aclose()
+
+
+def _print_decoded(decoded: DecodedMessage, *, raw: bool) -> None:
+    """Render one DecodedMessage as a Rich table.
+
+    In ``raw`` mode every protobuf field is printed; otherwise we surface
+    a small curated set per inner type. The curated set is intentionally
+    short — it's the "did the connection work?" view, not the full data
+    dictionary.
+    """
+    title = (
+        f"{decoded.type_name} "
+        f"(cmd_func={decoded.cmd_func}, cmd_id={decoded.cmd_id}, "
+        f"seq={decoded.seq})"
+    )
+
+    fields_to_show: list[tuple[str, str]]
+    if raw:
+        fields_to_show = [(k, _stringify_field(v)) for k, v in sorted(decoded.fields.items())]
+    else:
+        fields_to_show = _curated_fields_for(decoded)
+
+    if not fields_to_show:
+        _console.print(f"[yellow]{title}[/yellow] [dim](no fields)[/dim]")
+        return
+
+    table = Table(title=title)
+    table.add_column("field", style="cyan")
+    table.add_column("value", style="white")
+    for k, v in fields_to_show:
+        table.add_row(k, v)
+    _console.print(table)
+
+
+def _curated_fields_for(decoded: DecodedMessage) -> list[tuple[str, str]]:
+    """Return a short, human-meaningful summary per inner message type.
+
+    Field selection mirrors what the existing REST ``status`` command shows
+    where possible (SOC, watts in/out) so the two CLIs feel related. For
+    BMSHeartBeatReport we also include the per-pack identifier ``num``
+    so the user can tell pack 0 / pack 1 / etc. apart.
+    """
+    f = decoded.fields
+    keys: tuple[str, ...]
+    if decoded.type_name == "DisplayPropertyUpload":
+        keys = (
+            "bms_batt_soc",
+            "cms_batt_soc",
+            "pow_in_sum_w",
+            "pow_out_sum_w",
+            "pow_get_ac_in",
+            "pow_get_ac_out",
+            "pow_get_pv",
+            "pow_get_pv2",
+            "pow_get_dc",
+            "errcode",
+            "pd_err_code",
+        )
+    elif decoded.type_name == "RuntimePropertyUpload":
+        keys = (
+            "bms_batt_vol",
+            "bms_batt_amp",
+            "bms_min_cell_vol",
+            "bms_max_cell_vol",
+            "temp_pcs_ac",
+            "temp_pcs_dc",
+            "plug_in_info_ac_in_vol",
+            "plug_in_info_ac_in_amp",
+            "plug_in_info_ac_out_vol",
+            "plug_in_info_ac_out_amp",
+        )
+    elif decoded.type_name == "BMSHeartBeatReport":
+        keys = (
+            "num",
+            "soc",
+            "f32_show_soc",
+            "vol",
+            "amp",
+            "temp",
+            "cycles",
+            "soh",
+            "full_cap",
+            "remain_cap",
+            "input_watts",
+            "output_watts",
+        )
+    elif decoded.type_name == "CMSHeartBeatReport":
+        # CMSHeartBeatReport nests two sub-messages — flatten one level so
+        # the user sees actual values rather than dict reprs.
+        flat: list[tuple[str, str]] = []
+        for sub_key in ("v1p0", "v1p3"):
+            sub = f.get(sub_key)
+            if isinstance(sub, dict):
+                for k in (
+                    "f32_lcd_show_soc",
+                    "lcd_show_soc",
+                    "chg_remain_time",
+                    "dsg_remain_time",
+                    "max_charge_soc",
+                    "min_dsg_soc",
+                    "ems_is_normal_flag",
+                    "chg_disable_cond",
+                    "dsg_disable_cond",
+                    "sys_chg_dsg_state",
+                ):
+                    if k in sub:
+                        flat.append((f"{sub_key}.{k}", _stringify_field(sub[k])))
+        return flat
+    else:  # pragma: no cover — _ROUTING is closed over these four names
+        return [(k, _stringify_field(v)) for k, v in sorted(f.items())]
+
+    return [(k, _stringify_field(f[k])) for k in keys if k in f]
+
+
+def _stringify_field(value: Any) -> str:
+    """Render a single field value for display.
+
+    Floats round to 3 decimals (enough for V/A/W readings without dumping
+    a long tail of float noise from the protobuf float32→float64 cast).
+    Other types use their default repr.
+    """
+    if isinstance(value, float):
+        return f"{value:.3f}"
+    if isinstance(value, list):
+        # Common case: BMS per-cell vectors. Truncate to keep the table tidy.
+        if len(value) > 8:
+            return f"[{', '.join(str(v) for v in value[:8])}, … ({len(value)} items)]"
+        return "[" + ", ".join(str(v) for v in value) + "]"
+    return str(value)
 
 
 if __name__ == "__main__":  # pragma: no cover

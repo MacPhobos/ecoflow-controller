@@ -43,6 +43,26 @@ class Settings(BaseSettings):
         default=None,
         description="EcoFlow IoT Open API secret key. Used for HMAC signing.",
     )
+    # The two consumer-app fields below feed the MQTT path (mqtt_auth +
+    # mqtt_client). They are *separate* from access_key/secret_key because
+    # they live in a different EcoFlow auth realm: the developer key pair
+    # talks to /iot-open/*, the consumer email/password talks to /auth/login
+    # to mint short-lived MQTT credentials. The REST path doesn't need
+    # these; the MQTT path doesn't need access_key/secret_key. They can
+    # safely coexist in the same .env.
+    #
+    # With env_prefix="ECOFLOW_" these fields resolve to ECOFLOW_EMAIL and
+    # ECOFLOW_PASSWORD respectively. The attribute names stay short to keep
+    # the Python call sites readable (`settings.email`, not
+    # `settings.ecoflow_email`).
+    email: str | None = Field(
+        default=None,
+        description="Consumer-app email address (used only for the MQTT credential flow).",
+    )
+    password: SecretStr | None = Field(
+        default=None,
+        description="Consumer-app password (used only for the MQTT credential flow).",
+    )
     api_base_url: str = Field(
         default="https://api.ecoflow.com",
         description="Base URL for the EcoFlow IoT Open API.",
@@ -59,6 +79,29 @@ class Settings(BaseSettings):
         default=Path("samples"),
         description="Directory where raw API responses are saved.",
     )
+
+    def require_mqtt_credentials(self) -> tuple[str, str]:
+        """Return the consumer-app email/password used to mint MQTT creds.
+
+        Raises :class:`EcoFlowConfigError` with a message that names the
+        environment variables (``ECOFLOW_EMAIL`` / ``ECOFLOW_PASSWORD``)
+        the user actually has to set — not the Python attribute names —
+        since this is what shows up in the CLI when they forget.
+        """
+        if self.email is None or self.password is None:
+            raise EcoFlowConfigError(
+                "EcoFlow consumer credentials are not configured. Set "
+                "ECOFLOW_EMAIL and ECOFLOW_PASSWORD in your environment or "
+                ".env file. These are your EcoFlow mobile-app email and "
+                "password (NOT the developer access/secret keys)."
+            )
+        email = self.email
+        pw = self.password.get_secret_value()
+        if not email or not pw:
+            raise EcoFlowConfigError(
+                "EcoFlow consumer credentials are present but empty. Check .env."
+            )
+        return email, pw
 
     def require_credentials(self) -> tuple[str, str]:
         """Return the access key and secret key, or raise ``EcoFlowConfigError``.
