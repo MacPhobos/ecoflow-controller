@@ -139,8 +139,6 @@ class TestUnknownCommandSkipped:
     """
 
     def test_unknown_routed_message_is_skipped(self) -> None:
-        from typing import Any, cast
-
         from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
 
         envelope_pb2: Any = cast(Any, _envelope_pb2)
@@ -159,8 +157,6 @@ class TestUnknownCommandSkipped:
         # Real envelopes mix known and unknown headers. Make sure the
         # known one still gets through when an unknown one is in the
         # same envelope.
-        from typing import Any, cast
-
         from ecoflow_delta.proto import delta3plus_pb2 as _delta3plus_pb2
         from ecoflow_delta.proto import envelope_pb2 as _envelope_pb2
 
