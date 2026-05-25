@@ -163,3 +163,47 @@ class TestFormatTimeoutDiagnostic:
             assert f"/topic/{i}" in msg
         for i in range(5, 10):
             assert f"/topic/{i}" not in msg
+
+    def test_reports_idle_cloud_side_when_only_acks_received(self) -> None:
+        # The key new diagnostic path: we received messages, and ALL of
+        # them decoded as cloud_ack envelopes (no routable telemetry,
+        # no other unroutable headers). Surface the explicit
+        # "IDLE cloud-side" message and the --reauth-interval hint.
+        stats = StreamStats(request_published=True)
+        stats.topic_counts = Counter({"/app/9999/SN/thing/property/get_reply": 3})
+        stats.cloud_ack_count = 3
+        # IMPORTANT: unroutable_header_count stays 0 — only acks were seen.
+        msg = _format_timeout_diagnostic("P351ZAH4PGCJ0425", 30.0, stats)
+
+        # Surfaces the specific failure mode.
+        assert "IDLE cloud-side" in msg
+        assert "P351ZAH4PGCJ0425" in msg
+        # Quotes the count so the user knows we actually saw something.
+        assert "3 ACK-only response" in msg
+        # Mentions the ~15 minute TTL.
+        assert "15 min" in msg
+        # Suggests the next experiment.
+        assert "--reauth-interval" in msg
+        # Should NOT claim ZERO messages (we got 3).
+        assert "ZERO" not in msg
+
+    def test_mixed_acks_and_unroutables_uses_general_diagnostic(self) -> None:
+        # If we received cloud_acks AND other unroutable headers, the
+        # specific "IDLE cloud-side" path doesn't trigger — we fall
+        # through to the general "broker delivered N message(s)" path
+        # which mentions both counts so the user can still investigate.
+        stats = StreamStats(request_published=True)
+        stats.topic_counts = Counter({"/topic/a": 2, "/topic/b": 1})
+        stats.cloud_ack_count = 1
+        stats.unroutable_header_count = 2
+
+        msg = _format_timeout_diagnostic("SN", 10.0, stats)
+
+        # General path: mentions total messages and per-topic breakdown.
+        assert "3 message" in msg
+        # Calls out both subcounters so the human can decide which path
+        # to dig into.
+        assert "1 were cloud-ACK envelopes" in msg
+        assert "2 were unroutable headers" in msg
+        # The IDLE-cloud-side text is NOT used in this mixed case.
+        assert "IDLE cloud-side" not in msg

@@ -38,8 +38,11 @@ the pinned commit. Specifically:
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import ssl
+import time
 from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -104,7 +107,8 @@ class StreamStats:
 
     The CLI inspects this dataclass when telemetry times out so the user
     gets actionable diagnostics ("broker is silent" vs "broker is talking
-    but only on topics we don't decode") instead of a bare timeout.
+    but only on topics we don't decode" vs "broker is acking but the
+    device is idle cloud-side") instead of a bare timeout.
     """
 
     # Counts indexed by full topic string. We use a Counter rather than
@@ -115,6 +119,28 @@ class StreamStats:
     # tells the user whether "no telemetry" means "request never went
     # out" vs "request went out and was ignored".
     request_published: bool = False
+
+    # Count of envelopes whose only decoded contents were cloud-ACK-shaped
+    # UnroutableHeaders (see ``DecodedMessage.is_cloud_ack``). This is
+    # the signal that the broker received our request and replied with
+    # "got it, but the device is idle right now."
+    cloud_ack_count: int = 0
+
+    # Count of envelopes that contained unroutable (but non-ACK) headers
+    # — e.g. cmd_func/cmd_id we haven't added to the routing table yet.
+    # Surfaced in the timeout diagnostic so we know whether to investigate
+    # new firmware messages.
+    unroutable_header_count: int = 0
+
+    # Number of successful latestQuotas re-publishes performed by the
+    # poll-interval background task. ``request_published`` covers the
+    # initial publish; this counter covers everything after.
+    repolls_published: int = 0
+
+    # Number of completed re-auth cycles (--reauth-interval). Visible to
+    # callers so a long-running daemon can surface "we've rotated MQTT
+    # credentials N times in the last hour" in a higher-level UI.
+    reauth_cycles: int = 0
 
     @property
     def total_messages(self) -> int:
@@ -165,6 +191,7 @@ async def stream_telemetry(
     debug_wildcard: bool = False,
     stats: StreamStats | None = None,
     on_raw_message: Callable[[str, int], None] | None = None,
+    poll_interval: float = 0.0,
 ) -> AsyncGenerator[DecodedMessage, None]:
     """Async-generate decoded telemetry messages for ``device_sn``.
 
@@ -196,6 +223,14 @@ async def stream_telemetry(
         Optional callback ``(topic, payload_len_bytes) -> None`` fired
         for every received MQTT message *before* decode. Used by the
         CLI's --debug mode to log every topic touched.
+    poll_interval:
+        Seconds between background re-publishes of the ``latestQuotas``
+        request. Set to ``0`` (the default) to disable. When > 0, a
+        background asyncio task is spawned that publishes a fresh
+        request every ``poll_interval`` seconds with a new ``seq``. Used
+        by long-running ``--continuous`` collection to mirror upstream's
+        5-minute poll cadence — without it, an idle device would never
+        get re-prompted after the initial publish.
 
     Notes
     -----
@@ -245,36 +280,117 @@ async def stream_telemetry(
                 # anyway, and the listener should still get those.
                 logger.warning("latestQuotas publish failed: %s", exc)
 
-        async for message in client.messages:
-            # Track every received message so a timeout-diagnostic can
-            # report what (if anything) we DID see. This is intentionally
-            # before the bytes-vs-other dispatch — even non-binary frames
-            # tell the user the broker is reachable.
-            topic_str = str(message.topic)
-            if stats is not None:
-                stats.topic_counts[topic_str] += 1
+        # Optional: spawn a background task that re-publishes the
+        # latestQuotas request every poll_interval seconds. Mirrors
+        # upstream's 5-minute poll cadence so a long-running --continuous
+        # session keeps prodding the cloud even if the device is idle.
+        repolling_task: asyncio.Task[None] | None = None
+        if poll_interval > 0 and request_latest_quotas:
+            repolling_task = asyncio.create_task(
+                _repolling_loop(client, publish_topic, poll_interval, stats),
+                name=f"ecoflow-repoll-{device_sn}",
+            )
 
-            # message.payload is `bytes | bytearray | str | int | float | None`
-            # per aiomqtt. We only care about bytes — anything else is a
-            # broker misconfiguration we shouldn't try to paper over.
-            payload = message.payload
-            payload_len = len(payload) if isinstance(payload, bytes | bytearray) else 0
-            if on_raw_message is not None:
-                on_raw_message(topic_str, payload_len)
+        try:
+            async for message in client.messages:
+                # Track every received message so a timeout-diagnostic
+                # can report what (if anything) we DID see. This is
+                # intentionally before the bytes-vs-other dispatch —
+                # even non-binary frames tell the user the broker is
+                # reachable.
+                topic_str = str(message.topic)
+                if stats is not None:
+                    stats.topic_counts[topic_str] += 1
 
-            if not isinstance(payload, bytes | bytearray):
-                logger.debug(
-                    "ignoring non-binary MQTT payload on %s: type=%s",
-                    topic_str,
-                    type(payload).__name__,
-                )
-                continue
-            try:
-                for decoded in decode_envelope(bytes(payload)):
-                    yield decoded
-            except ValueError as exc:
-                # decode_envelope only raises on envelope-level parse
-                # failure (per-inner failures are already swallowed at
-                # debug level). Log and continue so one bad message
-                # doesn't terminate the stream.
-                logger.warning("dropping malformed MQTT envelope: %s", exc)
+                # message.payload is `bytes | bytearray | str | int | float | None`
+                # per aiomqtt. We only care about bytes — anything else
+                # is a broker misconfiguration we shouldn't try to paper
+                # over.
+                payload = message.payload
+                payload_len = len(payload) if isinstance(payload, bytes | bytearray) else 0
+                if on_raw_message is not None:
+                    on_raw_message(topic_str, payload_len)
+
+                if not isinstance(payload, bytes | bytearray):
+                    logger.debug(
+                        "ignoring non-binary MQTT payload on %s: type=%s",
+                        topic_str,
+                        type(payload).__name__,
+                    )
+                    continue
+                try:
+                    # include_raw_payload_hex=True so the CLI can render
+                    # hex in --debug. The cost is negligible (a single
+                    # .hex() per unroutable header) and we don't want to
+                    # re-decode just to get hex on demand.
+                    for decoded in decode_envelope(bytes(payload), include_raw_payload_hex=True):
+                        # Update stats BEFORE yielding so a caller that
+                        # aborts mid-stream still has accurate counters.
+                        if stats is not None and decoded.type_name == "UnroutableHeader":
+                            if decoded.is_cloud_ack():
+                                stats.cloud_ack_count += 1
+                            else:
+                                stats.unroutable_header_count += 1
+                        yield decoded
+                except ValueError as exc:
+                    # decode_envelope only raises on envelope-level
+                    # parse failure (per-inner failures are already
+                    # swallowed at debug level). Log and continue so
+                    # one bad message doesn't terminate the stream.
+                    logger.warning("dropping malformed MQTT envelope: %s", exc)
+        finally:
+            # Cancel the repolling task on exit (success, error, or
+            # caller break/aclose). Without this, an interrupted stream
+            # leaves a dangling task that holds a reference to the now-
+            # closed MQTT client and crashes on the next publish attempt.
+            if repolling_task is not None:
+                repolling_task.cancel()
+                # Suppress both CancelledError (the expected exit) and
+                # any other lingering exception from the publish loop —
+                # we already logged transient publish errors inside the
+                # loop itself, so re-raising here would just mask the
+                # primary stream exit reason.
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await repolling_task
+
+
+async def _repolling_loop(
+    client: aiomqtt.Client,
+    publish_topic: str,
+    interval: float,
+    stats: StreamStats | None,
+) -> None:
+    """Background task: publish a fresh latestQuotas every ``interval`` seconds.
+
+    Sleeps ``interval`` first so the initial publish (already done by
+    ``stream_telemetry``) and the first repoll don't fire back-to-back.
+    Each repoll uses a fresh ``seq`` (derived from ``time.time()`` like
+    upstream's ``Date.now()``).
+
+    Cancellation is the documented exit path — the caller cancels this
+    task during stream teardown.
+    """
+    while True:
+        try:
+            await asyncio.sleep(interval)
+        except asyncio.CancelledError:
+            raise
+
+        seq = int(time.time() * 1000) & 0x7FFFFFFF
+        payload = encode_latest_quotas_request(seq=seq)
+        try:
+            await client.publish(publish_topic, payload, qos=_REQUEST_QOS)
+        except aiomqtt.MqttError as exc:
+            # Don't kill the background task on a transient publish
+            # error — the next tick may succeed. The stream loop will
+            # detect a hard disconnect via its own error path.
+            logger.warning("repoll publish failed: %s", exc)
+            continue
+
+        if stats is not None:
+            stats.repolls_published += 1
+        logger.info(
+            "repoll: published latestQuotas (seq=%d, interval=%.1fs)",
+            seq,
+            interval,
+        )

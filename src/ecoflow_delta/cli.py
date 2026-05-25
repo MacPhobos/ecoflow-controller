@@ -31,6 +31,12 @@ from .mqtt_auth import get_mqtt_credentials
 from .mqtt_client import StreamStats, stream_telemetry
 from .mqtt_decode import DecodedMessage
 
+# Module-level logger. INFO-level messages here are surfaced to stderr
+# only when --debug is set (see _configure_debug_logging below); under
+# normal operation they're suppressed so the CLI's "user" output stays
+# in stdout via the Rich console.
+logger = logging.getLogger(__name__)
+
 app = typer.Typer(
     help=(
         "Read-only telemetry collector for the EcoFlow DELTA 3 Plus. "
@@ -393,6 +399,14 @@ def _configure_debug_logging() -> None:
         target.propagate = False
 
 
+# Default cadence for the --poll-interval background republisher when
+# --continuous is set. Mirrors upstream's 5-minute "latestQuotas" poll
+# (see foxthefox/ioBroker.ecoflow-mqtt main.js around the
+# ``setInterval(this.config.intervalQuotaRefresh)`` call — the upstream
+# default is 5 minutes per the adapter config).
+_DEFAULT_POLL_INTERVAL_SECONDS = 300.0
+
+
 @app.command("mqtt-status")
 def mqtt_status(
     device_sn: str | None = typer.Option(
@@ -409,6 +423,25 @@ def mqtt_status(
         False,
         "--continuous",
         help="Keep streaming until Ctrl+C. Otherwise exit after the first envelope.",
+    ),
+    poll_interval: float = typer.Option(
+        -1.0,
+        "--poll-interval",
+        help=(
+            "Seconds between background re-publishes of the latestQuotas "
+            "request. Default: 300s (5 min) when --continuous is set, 0 "
+            "(one-shot, no re-publish) otherwise. Pass 0 to disable explicitly."
+        ),
+    ),
+    reauth_interval: float = typer.Option(
+        0.0,
+        "--reauth-interval",
+        help=(
+            "EXPERIMENTAL: seconds between full disconnect + re-auth + "
+            "reconnect cycles. Tests whether a fresh authenticated session "
+            "re-activates an idle device cloud-side. 0 disables. Requires "
+            "--continuous to be useful."
+        ),
     ),
     raw: bool = typer.Option(
         False,
@@ -442,6 +475,21 @@ def mqtt_status(
     if debug:
         _configure_debug_logging()
 
+    # Resolve the poll-interval default lazily: -1 means "user didn't
+    # pass --poll-interval, derive a sensible default from --continuous".
+    # 0 means "user explicitly disabled it." Any positive value is used
+    # as-is.
+    resolved_poll_interval = poll_interval
+    if resolved_poll_interval < 0:
+        resolved_poll_interval = _DEFAULT_POLL_INTERVAL_SECONDS if continuous else 0.0
+
+    if reauth_interval > 0 and not continuous:
+        _err_console.print(
+            "[yellow]warning:[/yellow] --reauth-interval is only meaningful with "
+            "--continuous; ignoring."
+        )
+        reauth_interval = 0.0
+
     try:
         asyncio.run(
             _run_mqtt_status(
@@ -452,6 +500,8 @@ def mqtt_status(
                 continuous=continuous,
                 raw=raw,
                 debug=debug,
+                poll_interval=resolved_poll_interval,
+                reauth_interval=reauth_interval,
             )
         )
     except EcoFlowError as exc:
@@ -460,6 +510,13 @@ def mqtt_status(
         # Ctrl-C in continuous mode is the documented exit path; print a
         # newline so the user's shell prompt lands on its own line.
         _console.print()
+
+
+# Backoff cap for failed re-auth cycles. Capped at 60s so a long-running
+# poller doesn't end up sleeping minutes between auth retries — the user
+# almost always wants the next attempt to happen "soon" after a hiccup.
+_REAUTH_BACKOFF_CAP_SECONDS = 60.0
+_REAUTH_BACKOFF_BASE_SECONDS = 1.0
 
 
 async def _run_mqtt_status(
@@ -471,6 +528,8 @@ async def _run_mqtt_status(
     continuous: bool,
     raw: bool,
     debug: bool,
+    poll_interval: float = 0.0,
+    reauth_interval: float = 0.0,
 ) -> None:
     """Authenticate, subscribe, and pretty-print decoded telemetry.
 
@@ -481,16 +540,109 @@ async def _run_mqtt_status(
     The ``timeout`` value bounds *only* the wait for the first envelope.
     Once one decoded message has been printed, the timeout is dropped so
     ``--continuous`` runs indefinitely (Ctrl-C is the documented exit).
-    """
-    _console.print(f"[dim]authenticating as {email}…[/dim]")
-    creds = await get_mqtt_credentials(email, password)
-    _console.print(f"[dim]connecting to {creds.url()} (user_id={creds.user_id})…[/dim]")
 
+    When ``reauth_interval > 0`` we run an outer loop that recreates the
+    inner stream after that many seconds, re-running the consumer auth
+    flow each cycle. The first cycle still respects ``timeout``;
+    subsequent cycles do not (the user has already proven the
+    auth/subscribe path works).
+    """
     stats = StreamStats()
 
+    if reauth_interval <= 0:
+        # Single-session mode: one auth, one stream, one timeout window.
+        await _run_one_session(
+            email=email,
+            password=password,
+            device_sn=device_sn,
+            timeout=timeout,
+            continuous=continuous,
+            raw=raw,
+            debug=debug,
+            poll_interval=poll_interval,
+            stats=stats,
+            first_session=True,
+        )
+        return
+
+    # Multi-session (experimental --reauth-interval) mode. The outer
+    # loop never exits voluntarily; the user kills it with Ctrl-C.
+    first_session = True
+    while True:
+        try:
+            await asyncio.wait_for(
+                _run_one_session(
+                    email=email,
+                    password=password,
+                    device_sn=device_sn,
+                    timeout=timeout,
+                    continuous=True,  # always continuous within a reauth window
+                    raw=raw,
+                    debug=debug,
+                    poll_interval=poll_interval,
+                    stats=stats,
+                    first_session=first_session,
+                ),
+                timeout=reauth_interval,
+            )
+            # _run_one_session returned cleanly (no exception, no Ctrl-C)
+            # which under `continuous=True` shouldn't normally happen
+            # except when the broker disconnects. Loop around and re-auth
+            # in either case.
+        except TimeoutError:
+            # reauth_interval expired; this is the documented exit path
+            # for one cycle. Fall through to the post-loop re-auth.
+            pass
+        except EcoFlowError as exc:
+            # An error inside _run_one_session (auth failed, broker
+            # rejected us, etc.) — don't bail; back off and retry.
+            _err_console.print(f"[yellow]session ended:[/yellow] {exc}")
+
+        first_session = False
+        stats.reauth_cycles += 1
+        _console.print(f"[dim]reauth cycle #{stats.reauth_cycles}: reconnecting…[/dim]")
+
+
+async def _run_one_session(
+    *,
+    email: str,
+    password: str,
+    device_sn: str,
+    timeout: float,
+    continuous: bool,
+    raw: bool,
+    debug: bool,
+    poll_interval: float,
+    stats: StreamStats,
+    first_session: bool,
+) -> None:
+    """Run one MQTT session: auth, connect, subscribe, stream.
+
+    Factored out of :func:`_run_mqtt_status` so the outer re-auth loop
+    can drive multiple sessions without duplicating the per-session
+    drain logic. ``first_session`` controls whether the initial-publish
+    timeout is enforced: on the first cycle it is; on subsequent cycles
+    we trust that the wire path works and just stream.
+
+    Auth failures during reconnect are retried with exponential backoff
+    capped at 60s — a transient EcoFlow API hiccup shouldn't kill a
+    long-running poller, but we also shouldn't hammer the API on a
+    persistent failure.
+    """
+    _console.print(f"[dim]authenticating as {email}…[/dim]")
+    creds = await _authenticate_with_backoff(email, password)
+    _console.print(f"[dim]connecting to {creds.url()} (user_id={creds.user_id})…[/dim]")
+    # Log a username prefix at INFO so the reauth experiment can prove
+    # the credentials actually rotated between cycles. The prefix alone
+    # is enough to tell distinct sessions apart; the rest of the username
+    # plus the password we never log (they're secrets per upstream).
+    logger.info(
+        "session credentials: username_prefix=%s user_id=%s",
+        creds.username[:8] if creds.username else "?",
+        creds.user_id,
+    )
+
     def _log_raw(topic: str, payload_len: int) -> None:
-        # Only routed via stream_telemetry when debug is on, so no need
-        # to gate inside the closure.
         _err_console.print(f"[dim]<- {topic} ({payload_len} bytes)[/dim]")
 
     stream = stream_telemetry(
@@ -499,23 +651,42 @@ async def _run_mqtt_status(
         debug_wildcard=debug,
         stats=stats,
         on_raw_message=_log_raw if debug else None,
+        poll_interval=poll_interval,
     )
     try:
-        try:
-            async with asyncio.timeout(timeout):
-                first = await stream.__anext__()
-        except TimeoutError as exc:
-            raise EcoFlowError(_format_timeout_diagnostic(device_sn, timeout, stats)) from exc
-        except StopAsyncIteration as exc:  # broker disconnected before any data
-            raise EcoFlowError("MQTT stream ended before any telemetry was received") from exc
+        first: DecodedMessage | None = None
+        if first_session:
+            # First cycle bounds the wait-for-first-routable-message by
+            # timeout. We render unroutable headers in --debug but they
+            # do NOT count as "first telemetry received" (otherwise an
+            # idle device's cloud-ACK envelopes would silently satisfy
+            # the timeout and suppress the diagnostic).
+            try:
+                async with asyncio.timeout(timeout):
+                    async for decoded in stream:
+                        if decoded.type_name == "UnroutableHeader":
+                            if debug:
+                                _print_unroutable_header(decoded)
+                            continue
+                        first = decoded
+                        break
+            except TimeoutError as exc:
+                raise EcoFlowError(_format_timeout_diagnostic(device_sn, timeout, stats)) from exc
 
-        _print_decoded(first, raw=raw)
+            if first is None:
+                raise EcoFlowError("MQTT stream ended before any telemetry was received")
 
-        if not continuous:
-            return
+            _print_decoded(first, raw=raw)
+            if not continuous:
+                return
 
-        # Unbounded loop until Ctrl-C / broker disconnect.
+        # Continuous loop (within this session). On a reauth cycle the
+        # outer wait_for will cancel this when reauth_interval expires.
         async for decoded in stream:
+            if decoded.type_name == "UnroutableHeader":
+                if debug:
+                    _print_unroutable_header(decoded)
+                continue
             _print_decoded(decoded, raw=raw)
     finally:
         # Close the async generator so the MQTT context exits cleanly
@@ -523,15 +694,77 @@ async def _run_mqtt_status(
         await stream.aclose()
 
 
+async def _authenticate_with_backoff(email: str, password: str) -> Any:
+    """Run the consumer-app auth flow with exponential backoff on failure.
+
+    The backoff is bounded at ``_REAUTH_BACKOFF_CAP_SECONDS`` so a
+    persistently broken API endpoint doesn't drive the retry interval
+    out to absurd values. We never give up on auth — the caller is
+    expected to Ctrl-C if a reasonable number of attempts have failed.
+
+    Returns the :class:`MqttCredentials` instance from
+    :func:`mqtt_auth.get_mqtt_credentials` (typed as ``Any`` here to
+    avoid a circular type-only import at the top of the module).
+    """
+    delay = _REAUTH_BACKOFF_BASE_SECONDS
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return await get_mqtt_credentials(email, password)
+        except EcoFlowError as exc:
+            _err_console.print(
+                f"[yellow]auth attempt {attempt} failed:[/yellow] {exc} (retrying in {delay:.1f}s)"
+            )
+            await asyncio.sleep(delay)
+            delay = min(delay * 2.0, _REAUTH_BACKOFF_CAP_SECONDS)
+
+
+def _print_unroutable_header(decoded: DecodedMessage) -> None:
+    """Render an unroutable Header in --debug mode.
+
+    Cloud ACKs (cmd_func=0, cmd_id=0, only seq populated) are visually
+    distinct — they're the broker's "got it, device is idle" reply and
+    most of the time they're what the user is looking at. Non-ACK
+    unroutables (real but unrouted cmd_func/cmd_id) get a slightly
+    louder presentation so they stand out as "maybe new firmware".
+    """
+    if decoded.is_cloud_ack():
+        seq_str = str(decoded.seq) if decoded.seq is not None else "?"
+        _err_console.print(
+            f"[dim]<- cloud-ACK envelope (seq={seq_str}, "
+            f"hex={decoded.raw_payload_hex or '-'})[/dim]"
+        )
+        return
+
+    title = (
+        f"UnroutableHeader cmd_func={decoded.cmd_func} cmd_id={decoded.cmd_id} (seq={decoded.seq})"
+    )
+    table = Table(title=title, title_style="yellow")
+    table.add_column("field", style="cyan")
+    table.add_column("value", style="white")
+    for k, v in sorted(decoded.fields.items()):
+        table.add_row(k, _stringify_field(v))
+    if decoded.raw_payload_hex:
+        table.add_row("pdata_hex", decoded.raw_payload_hex)
+    _err_console.print(table)
+
+
 def _format_timeout_diagnostic(device_sn: str, timeout: float, stats: StreamStats) -> str:
     """Build a one-paragraph error message with what (if anything) we saw.
 
     The old "timed out after 30s" message is true but unhelpful — it
-    can't distinguish "broker is unreachable", "broker is talking to us
-    on topics we don't recognize", and "device is offline so nothing
-    flows even though our subscription works". Surface the per-topic
-    counters and the publish-success flag so the user can tell those
-    cases apart at a glance.
+    can't distinguish:
+
+    * "broker is unreachable" (ZERO messages),
+    * "broker is acking but device is idle" (only cloud_ack envelopes),
+    * "broker is chatty on topics/inners we don't decode" (some
+      unroutable headers, none routable),
+    * "broker pushed routable data but no telemetry surfaced before the
+      timeout" (rare; usually a decode bug, not a cloud bug).
+
+    Surface the per-topic counters, ACK count, and publish-success flag
+    so the user can tell those cases apart at a glance.
     """
     parts: list[str] = [
         f"timed out after {timeout:g}s waiting for telemetry for device {device_sn}.",
@@ -543,20 +776,52 @@ def _format_timeout_diagnostic(device_sn: str, timeout: float, stats: StreamStat
         parts.append("latestQuotas request was NOT published (publish call failed).")
 
     if stats.total_messages == 0:
+        # Path 1: broker delivered nothing. Existing diagnostic is still
+        # the right one — device is likely offline at the network layer,
+        # or our subscription didn't take.
         parts.append(
             "Broker delivered ZERO messages during the wait — the connection may be "
             "subscribed but the cloud has nothing to send. If `ecoflow devices` shows "
             "the unit as offline, MQTT cannot return live data: power on / wake the "
             "device and retry."
         )
+    elif stats.cloud_ack_count > 0 and stats.unroutable_header_count == 0:
+        # Path 2: broker acked with the minimal "device is idle" envelope.
+        # This is the empirical 7-byte-ACK case — surface it explicitly
+        # so the user knows the cloud heard our request and chose not to
+        # forward it to the device. The fix is to wake the official app
+        # OR experiment with the --reauth-interval flag.
+        parts.append(
+            f"device {device_sn} is IDLE cloud-side. The EcoFlow broker "
+            f"acknowledged our latestQuotas request ({stats.cloud_ack_count} "
+            "ACK-only response(s) received) but no telemetry data was returned. "
+            "This typically means the device's cloud-side session has expired "
+            "(~15 min after last EcoFlow app use). "
+            "To re-activate: open the EcoFlow mobile app once. "
+            "To test whether a fresh auth cycle re-activates the device "
+            "autonomously, try: "
+            "uv run ecoflow mqtt-status --continuous --reauth-interval 600 --debug"
+        )
     else:
-        # Show the top 5 topics. In practice the EcoFlow broker emits
-        # very few distinct topics per user so 5 is more than enough.
+        # Path 3: messages arrived but none decoded to routable inners.
+        # Either we saw non-ACK unroutables (new firmware messages?) or
+        # the broker is delivering on a topic we don't decode at all.
         top = stats.topic_counts.most_common(5)
         summary = ", ".join(f"{t}={n}" for t, n in top)
+        ack_note = ""
+        if stats.cloud_ack_count > 0:
+            # Mixed case: some cloud-acks AND some other unroutables.
+            ack_note = f" {stats.cloud_ack_count} were cloud-ACK envelopes;"
+        unroutable_note = ""
+        if stats.unroutable_header_count > 0:
+            unroutable_note = (
+                f" {stats.unroutable_header_count} were unroutable headers "
+                "(possible new firmware cmd_func/cmd_id);"
+            )
         parts.append(
             f"Broker delivered {stats.total_messages} message(s) on "
-            f"{len(stats.topic_counts)} topic(s): {summary}. "
+            f"{len(stats.topic_counts)} topic(s): {summary}."
+            f"{ack_note}{unroutable_note} "
             "None decoded to a routable inner message. Re-run with --debug to log "
             "every topic + byte length."
         )

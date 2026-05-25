@@ -1,12 +1,14 @@
 """Tests for the MQTT client module's topic helpers and stats dataclass.
 
-The async ``stream_telemetry`` itself is intentionally not unit-tested
-in this file — exercising it would require either a live EcoFlow broker
-or a heavy aiomqtt mock that simulates the publish/subscribe loop. What
-*is* tested here is the deterministic, pure-function surface:
+The full async ``stream_telemetry`` is intentionally not exercised
+end-to-end here — that would require a live EcoFlow broker or a heavy
+aiomqtt mock that simulates the publish/subscribe loop. What *is*
+tested here is the deterministic surface:
 
 * Topic templates produce the exact strings upstream uses.
 * ``StreamStats`` behaves as expected (counter + flag + computed total).
+* The repolling background loop publishes at the right cadence given a
+  mock client.
 
 The topic templates are critical because they encode upstream's URL
 shape exactly. A typo here would cause the broker to silently accept
@@ -16,10 +18,15 @@ mode this iteration is trying to diagnose.
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
+from typing import Any
+
+import pytest
 
 from ecoflow_delta.mqtt_client import (
     StreamStats,
+    _repolling_loop,
     get_reply_topic,
     get_topic,
     property_topic,
@@ -97,3 +104,200 @@ class TestStreamStats:
         )
         assert stats.total_messages == 2
         assert stats.request_published is True
+
+    def test_new_counters_default_to_zero(self) -> None:
+        # The four counters added in this iteration must all start at
+        # zero so the timeout-diagnostic logic can rely on >0 meaning
+        # "we actually observed this."
+        stats = StreamStats()
+        assert stats.cloud_ack_count == 0
+        assert stats.unroutable_header_count == 0
+        assert stats.repolls_published == 0
+        assert stats.reauth_cycles == 0
+
+
+class _FakeMqttClient:
+    """Minimal stand-in for aiomqtt.Client that records publish calls.
+
+    We only need ``.publish(topic, payload, qos=...)`` to be awaitable
+    and to capture its arguments. Constructing a real aiomqtt.Client
+    here would require network sockets and TLS context the test loop
+    doesn't have.
+    """
+
+    def __init__(self) -> None:
+        self.published: list[tuple[str, bytes, int]] = []
+
+    async def publish(self, topic: str, payload: bytes, qos: int = 0) -> None:
+        self.published.append((topic, bytes(payload), qos))
+
+
+class TestRepollingLoop:
+    """The background republisher must publish once per ``interval``.
+
+    We can't realistically wait 5 minutes in a unit test, so we patch
+    ``asyncio.sleep`` to be a no-op-ish counter. The loop's structure
+    is: sleep -> publish -> sleep -> publish ... so N publishes implies
+    N sleeps were awaited.
+
+    These tests don't use pytest-asyncio (not a project dep) — they
+    drive each coroutine through ``asyncio.run`` directly.
+    """
+
+    def test_publishes_once_per_interval(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Replace asyncio.sleep with a counter that cancels the loop
+        # after exactly 3 ticks. This proves the loop calls publish
+        # once per sleep cycle without us waiting wall-clock seconds.
+        sleep_calls: list[float] = []
+
+        async def fake_sleep(seconds: float) -> None:
+            sleep_calls.append(seconds)
+            if len(sleep_calls) >= 3:
+                raise asyncio.CancelledError
+
+        monkeypatch.setattr("ecoflow_delta.mqtt_client.asyncio.sleep", fake_sleep)
+
+        client = _FakeMqttClient()
+        stats = StreamStats()
+        topic = "/app/9999/SN1234/thing/property/get"
+
+        async def runner() -> None:
+            with pytest.raises(asyncio.CancelledError):
+                await _repolling_loop(client, topic, interval=300.0, stats=stats)  # type: ignore[arg-type]
+
+        asyncio.run(runner())
+
+        # Three sleep calls, three publishes? No — the loop publishes
+        # AFTER sleep, so the 3rd sleep raises before the 3rd publish.
+        # We expect exactly 2 publishes (after sleeps 1 and 2).
+        assert len(client.published) == 2
+        assert stats.repolls_published == 2
+
+        # Each publish used the configured interval and topic.
+        for published_topic, payload, qos in client.published:
+            assert published_topic == topic
+            assert qos == 0
+            # Payload is the latestQuotas wire bytes — non-empty.
+            assert len(payload) > 0
+
+        # All three sleeps were for the configured interval.
+        assert sleep_calls == [300.0, 300.0, 300.0]
+
+    def test_swallows_transient_publish_errors(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # If publish raises (broker hiccup), the loop must continue —
+        # the next tick may succeed and we don't want a transient blip
+        # to kill the long-running poller.
+        import aiomqtt
+
+        sleep_calls: list[float] = []
+
+        async def fake_sleep(seconds: float) -> None:
+            sleep_calls.append(seconds)
+            if len(sleep_calls) >= 3:
+                raise asyncio.CancelledError
+
+        monkeypatch.setattr("ecoflow_delta.mqtt_client.asyncio.sleep", fake_sleep)
+
+        class FlakyClient:
+            def __init__(self) -> None:
+                self.attempts = 0
+
+            async def publish(self, topic: str, payload: bytes, qos: int = 0) -> None:
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise aiomqtt.MqttError("transient broker error")
+
+        client: Any = FlakyClient()
+        stats = StreamStats()
+
+        async def runner() -> None:
+            with pytest.raises(asyncio.CancelledError):
+                await _repolling_loop(client, "/topic", interval=1.0, stats=stats)
+
+        asyncio.run(runner())
+
+        # Two publish attempts (failure + success). Only the successful
+        # one increments the counter.
+        assert client.attempts == 2
+        assert stats.repolls_published == 1
+
+
+class TestReauthBackoff:
+    """The CLI's _authenticate_with_backoff must:
+
+    * Retry on EcoFlowError, capped at 60s between attempts.
+    * Succeed when the underlying auth call eventually succeeds.
+    * Use exponential growth (1s -> 2s -> 4s -> 8s ...) for backoff.
+
+    We patch ``get_mqtt_credentials`` and ``asyncio.sleep`` to observe
+    the retry sequence without waiting wall-clock seconds.
+    """
+
+    def test_succeeds_after_transient_failures(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from ecoflow_delta import cli as cli_module
+        from ecoflow_delta.errors import EcoFlowAPIError
+
+        # Track sleeps so we can confirm exponential backoff cadence.
+        sleep_calls: list[float] = []
+
+        async def fake_sleep(seconds: float) -> None:
+            sleep_calls.append(seconds)
+
+        attempts: list[int] = [0]
+
+        async def flaky_auth(email: str, password: str) -> Any:
+            attempts[0] += 1
+            if attempts[0] <= 2:
+                raise EcoFlowAPIError(f"transient #{attempts[0]}")
+            # On the third try, "succeed" by returning a sentinel that
+            # _authenticate_with_backoff just returns through.
+            return object()
+
+        # cli.py calls ``await asyncio.sleep(delay)`` against the real
+        # asyncio module — patch the attribute directly. Tests reset it
+        # automatically thanks to monkeypatch.
+        monkeypatch.setattr("asyncio.sleep", fake_sleep)
+        monkeypatch.setattr(cli_module, "get_mqtt_credentials", flaky_auth)
+
+        result = asyncio.run(cli_module._authenticate_with_backoff("user@example.com", "password"))
+
+        # Authenticator returned the sentinel.
+        assert result is not None
+        # Three attempts total: two failures + one success.
+        assert attempts[0] == 3
+        # Two backoffs between failures: 1.0s and 2.0s (exponential).
+        assert sleep_calls == [1.0, 2.0]
+
+    def test_backoff_caps_at_60_seconds(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # If the auth function keeps failing, the sleep delay must not
+        # exceed 60s. Verify by letting it fail many times and checking
+        # the recorded delays.
+        from ecoflow_delta import cli as cli_module
+        from ecoflow_delta.errors import EcoFlowAPIError
+
+        sleep_calls: list[float] = []
+
+        class _Flaky:
+            should_succeed = False
+
+            async def __call__(self, email: str, password: str) -> Any:
+                if self.should_succeed:
+                    return object()
+                raise EcoFlowAPIError("persistent failure")
+
+        flaky = _Flaky()
+
+        async def fake_sleep(seconds: float) -> None:
+            sleep_calls.append(seconds)
+            # Stop after 10 backoffs so the test terminates.
+            if len(sleep_calls) >= 10:
+                flaky.should_succeed = True
+
+        monkeypatch.setattr("asyncio.sleep", fake_sleep)
+        monkeypatch.setattr(cli_module, "get_mqtt_credentials", flaky)
+
+        asyncio.run(cli_module._authenticate_with_backoff("user@example.com", "password"))
+
+        # Backoff sequence: 1, 2, 4, 8, 16, 32, 60, 60, 60, 60.
+        # The 7th backoff would naturally be 64s but is capped to 60s.
+        assert sleep_calls == [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0, 60.0]
