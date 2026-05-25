@@ -1,0 +1,465 @@
+// EcoFlow DELTA 3 Plus (D361 series) inner protobuf schemas.
+//
+// Source: foxthefox/ioBroker.ecoflow-mqtt,
+//   lib/dict_data/ef_delta3plus_data.js  (`protoSource` constant)
+//
+// Pinned upstream commit: d3ee05708d1801bb8eb67bf8703b88acc7f04d4b
+// URL: https://github.com/foxthefox/ioBroker.ecoflow-mqtt/blob/
+//      d3ee05708d1801bb8eb67bf8703b88acc7f04d4b/lib/dict_data/ef_delta3plus_data.js
+//
+// Scope: read-only telemetry. We include only the four messages the routing
+// table dispatches to plus their transitive type dependencies. The set_dp3 /
+// setReply_dp3 / setHeader* (write-side) messages from upstream are
+// deliberately omitted since v1 is read-only.
+//
+// Routing (cmd_func, cmd_id) -> message type:
+//   (254, 21) -> DisplayPropertyUpload
+//   (254, 22) -> RuntimePropertyUpload
+//   (32, 50)  -> BMSHeartBeatReport
+//   (32, 2)   -> CMSHeartBeatReport
+//
+// To regenerate the *_pb2.py files: `make proto-gen`
+
+syntax = "proto3";
+
+package ecoflow_delta;
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum AC_IN_CHG_MODE {
+  AC_IN_CHG_MODE_SELF_DEF_POW = 0;
+  AC_IN_CHG_MODE_BAT_OPTIMAL_POW = 1;
+  AC_IN_CHG_MODE_SILENCE = 2;
+}
+
+enum PV_PLUG_INDEX {
+  PV_PLUG_INDEX_RESV = 0;
+  PV_PLUG_INDEX_1 = 1;
+  PV_PLUG_INDEX_2 = 2;
+}
+
+enum PV_CHG_VOL_SPEC {
+  PV_CHG_VOL_SPEC_RESV = 0;
+  PV_CHG_VOL_SPEC_12V = 1;
+  PV_CHG_VOL_SPEC_24V = 2;
+  PV_CHG_VOL_SPEC_48V = 3;
+}
+
+enum STATISTICS_OBJECT {
+  STATISTICS_OBJECT_START = 0;
+  STATISTICS_OBJECT_DEV_WORK_TIME = 1;
+  STATISTICS_OBJECT_AC_OUT_ENERGY = 2;
+  STATISTICS_OBJECT_DC12V_OUT_ENERGY = 3;
+  STATISTICS_OBJECT_TYPEC_OUT_ENERGY = 4;
+  STATISTICS_OBJECT_USBA_OUT_ENERGY = 5;
+  STATISTICS_OBJECT_AC_IN_ENERGY = 6;
+  STATISTICS_OBJECT_PV_IN_ENERGY = 7;
+  STATISTICS_OBJECT_AC_IN_0W_100W_TIME = 8;
+  STATISTICS_OBJECT_AC_IN_OVER_100W_TIME = 9;
+  STATISTICS_OBJECT_AC_OUT_0W_50W_TIME = 10;
+  STATISTICS_OBJECT_AC_OUT_50W_100W_TIME = 11;
+  STATISTICS_OBJECT_AC_OUT_100W_200W_TIME = 12;
+  STATISTICS_OBJECT_AC_OUT_OVER_200W_TIME = 13;
+  STATISTICS_OBJECT_AC_OUT_200W_300W_TIME = 14;
+  STATISTICS_OBJECT_AC_OUT_300W_400W_TIME = 15;
+  STATISTICS_OBJECT_AC_OUT_400W_500W_TIME = 16;
+  STATISTICS_OBJECT_AC_OUT_OVER_500W_TIME = 17;
+  STATISTICS_OBJECT_PV_IN_TIME = 18;
+  STATISTICS_OBJECT_TYPEC_IN_TIME = 19;
+  STATISTICS_OBJECT_DC_OUT_0W_60W_TIME = 20;
+  STATISTICS_OBJECT_DC_OUT_OVER_60W_TIME = 21;
+  STATISTICS_OBJECT_TYPEC_OUT_0W_30W_TIME = 22;
+  STATISTICS_OBJECT_TYPEC_OUT_30W_60W_TIME = 23;
+  STATISTICS_OBJECT_TYPEC_OUT_OVER_60W_TIME = 24;
+  STATISTICS_OBJECT_USBA_OUT_TIME = 25;
+  STATISTICS_OBJECT_LED_OUT_TIME = 26;
+}
+
+// ---------------------------------------------------------------------------
+// Supporting messages (transitive deps for the four routed types)
+// ---------------------------------------------------------------------------
+
+message StatisticsRecordItem {
+  optional STATISTICS_OBJECT statistics_object = 1;
+  optional uint32 statistics_content = 2;
+}
+
+message DisplayStatisticsRecordList {
+  repeated StatisticsRecordItem list_info = 1;
+}
+
+message RuntimeStatisticsRecordList {
+  repeated StatisticsRecordItem list_info = 1;
+}
+
+message PvDcChgSetting {
+  optional PV_PLUG_INDEX pv_plug_index = 1;
+  optional PV_CHG_VOL_SPEC pv_chg_vol_spec = 2;
+  optional uint32 pv_chg_amp_limit = 3;
+}
+
+message PvDcChgSettingList {
+  repeated PvDcChgSetting list_info = 1;
+}
+
+message PvChgMaxItem {
+  optional uint32 pv_chg_vol_type = 1;
+  optional uint32 pv_chg_amp_max = 2;
+  optional uint32 pv_chg_amp_mini = 3;
+}
+
+message PvChgMaxList {
+  repeated PvChgMaxItem pv_chg_max_item = 1;
+}
+
+message WirelessCoordinateList {
+  optional int32 connect_flag = 1;
+  optional uint32 dev_type = 2;
+  optional uint32 dev_detail = 3;
+  optional string dev_sn = 4;
+  optional uint32 dev_firm_ver = 5;
+  optional uint32 dev_err_code = 6;
+}
+
+message SetTimeTaskWrite {
+  optional uint32 task_index = 1;
+  optional int32 is_valid = 2;
+  optional int32 is_cfg = 3;
+  optional int32 is_enable = 4;
+  optional uint32 conflict_flag = 5;
+  optional uint32 type = 6;
+  optional uint32 time_mode = 7;
+  optional uint32 time_param = 8;
+  repeated uint32 time_table = 9;
+}
+
+message ResvInfo {
+  repeated uint32 resv_info = 1;
+}
+
+message CfgEnergyStrategyOperateMode {
+  optional int32 operate_self_powered_open = 1;
+  optional int32 operate_scheduled_open = 2;
+  optional int32 operate_tou_mode_open = 3;
+}
+
+message ems_heartbeat_pack_v1p0_t {
+  optional uint32 chg_state = 1;
+  optional uint32 chg_cmd = 2;
+  optional uint32 dsg_cmd = 3;
+  optional uint32 chg_vol = 4;
+  optional uint32 chg_amp = 5;
+  optional uint32 fan_level = 6;
+  optional uint32 max_charge_soc = 7;
+  optional uint32 bms_model = 8;
+  optional uint32 lcd_show_soc = 9;
+  optional uint32 open_ups_flag = 10;
+  optional uint32 bms_warning_state = 11;
+  optional uint32 chg_remain_time = 12;
+  optional uint32 dsg_remain_time = 13;
+  optional uint32 ems_is_normal_flag = 14;
+  optional float f32_lcd_show_soc = 15;
+  repeated uint32 bms_is_connt = 16;
+  optional uint32 max_available_num = 17;
+  optional uint32 open_bms_idx = 18;
+  optional uint32 para_vol_min = 19;
+  optional uint32 para_vol_max = 20;
+  optional uint32 min_dsg_soc = 21;
+  optional uint32 min_open_oil_eb_soc = 22;
+  optional uint32 max_close_oil_eb_soc = 23;
+}
+
+message ems_heartbeat_pack_v1p3_t {
+  optional uint32 chg_disable_cond = 1;
+  optional uint32 dsg_disable_cond = 2;
+  optional uint32 chg_line_plug_in_flag = 3;
+  optional uint32 sys_chg_dsg_state = 4;
+  optional uint32 ems_heartbeat_ver = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Routed messages
+// ---------------------------------------------------------------------------
+
+// (cmd_func=32, cmd_id=2)
+message CMSHeartBeatReport {
+  optional ems_heartbeat_pack_v1p0_t v1p0 = 1;
+  optional ems_heartbeat_pack_v1p3_t v1p3 = 2;
+}
+
+// (cmd_func=32, cmd_id=50)
+message BMSHeartBeatReport {
+  optional uint32 num = 1;
+  optional uint32 type = 2;
+  optional uint32 cell_id = 3;
+  optional uint32 err_code = 4;
+  optional uint32 sys_ver = 5;
+  optional uint32 soc = 6;
+  optional uint32 vol = 7;
+  optional int32 amp = 8;
+  optional int32 temp = 9;
+  optional uint32 open_bms_flag = 10;
+  optional uint32 design_cap = 11;
+  optional uint32 remain_cap = 12;
+  optional uint32 full_cap = 13;
+  optional uint32 cycles = 14;
+  optional uint32 soh = 15;
+  optional uint32 max_cell_vol = 16;
+  optional uint32 min_cell_vol = 17;
+  optional int32 max_cell_temp = 18;
+  optional int32 min_cell_temp = 19;
+  optional int32 max_mos_temp = 20;
+  optional int32 min_mos_temp = 21;
+  optional uint32 bms_fault = 22;
+  optional uint32 bq_sys_stat_reg = 23;
+  optional uint32 tag_chg_amp = 24;
+  optional float f32_show_soc = 25;
+  optional uint32 input_watts = 26;
+  optional uint32 output_watts = 27;
+  optional uint32 remain_time = 28;
+  optional uint32 mos_state = 29;
+  optional uint32 balance_state = 30;
+  optional uint32 max_vol_diff = 31;
+  optional uint32 cell_series_num = 32;
+  repeated uint32 cell_vol = 33;
+  optional uint32 cell_ntc_num = 34;
+  repeated int32 cell_temp = 35;
+  optional string hw_ver = 36;
+  optional uint32 bms_heartbeat_ver = 37;
+  optional uint32 ecloud_ocv = 38;
+  optional string bms_sn = 39;
+  optional uint32 product_type = 40;
+  optional uint32 product_detail = 41;
+  optional float act_soc = 42;
+  optional float diff_soc = 43;
+  optional float target_soc = 44;
+  optional uint32 sys_loader_ver = 45;
+  optional uint32 sys_state = 46;
+  optional uint32 chg_dsg_state = 47;
+  optional uint32 all_err_code = 48;
+  optional uint32 all_bms_fault = 49;
+  optional uint32 accu_chg_cap = 50;
+  optional uint32 accu_dsg_cap = 51;
+  optional float real_soh = 52;
+  optional float calendar_soh = 53;
+  optional float cycle_soh = 54;
+  optional uint32 mos_ntc_num = 55;
+  repeated int32 mos_temp = 56;
+  optional uint32 env_ntc_num = 57;
+  repeated int32 env_temp = 58;
+  optional uint32 heatfilm_ntc_num = 59;
+  repeated int32 heatfilm_temp = 60;
+  optional uint32 cur_sensor_ntc_num = 61;
+  repeated int32 cur_sensor_temp = 62;
+  optional int32 max_env_temp = 63;
+  optional int32 min_env_temp = 64;
+  optional int32 max_heatfilm_temp = 65;
+  optional int32 min_heatfilm_temp = 66;
+  optional int32 max_cur_sensor_temp = 67;
+  optional int32 min_cur_sensor_temp = 68;
+  optional uint32 balance_cmd = 69;
+  repeated uint32 remain_balance_time = 70;
+  optional uint32 afe_sys_status = 71;
+  optional uint32 mcu_pin_in_status = 72;
+  optional uint32 mcu_pin_out_status = 73;
+  optional uint32 bms_alarm_state1 = 74;
+  optional uint32 bms_alarm_state2 = 75;
+  optional uint32 bms_protect_state1 = 76;
+  optional uint32 bms_protect_state2 = 77;
+  optional uint32 bms_fault_state = 78;
+  optional uint32 accu_chg_energy = 79;
+  optional uint32 accu_dsg_energy = 80;
+  optional string pack_sn = 81;
+  optional uint32 water_in_flag = 82;
+}
+
+// (cmd_func=254, cmd_id=22)
+message RuntimePropertyUpload {
+  optional float temp_pcs_dc = 26;
+  optional float temp_pcs_ac = 27;
+  optional uint32 plug_in_info_ac_out_type = 59;
+  optional uint32 plug_in_info_ac_out_freq = 60;
+  optional float plug_in_info_ac_out_vol = 67;
+  optional float plug_in_info_ac_in_vol = 68;
+  optional float plug_in_info_pv2_amp = 71;
+  optional float plug_in_info_bms_vol = 169;
+  optional int32 pd_bms_comm_err = 174;
+  optional int32 pd_iot_comm_err = 175;
+  optional uint32 pd_firm_ver = 176;
+  optional uint32 iot_firm_ver = 177;
+  optional float plug_in_info_ac_in_amp = 223;
+  optional float plug_in_info_ac_out_amp = 224;
+  optional uint32 bms_firm_ver = 241;
+  optional float bms_batt_vol = 244;
+  optional float bms_batt_amp = 245;
+  optional uint32 bms_bal_state = 246;
+  optional uint32 bms_full_cap = 247;
+  optional uint32 bms_remain_cap = 249;
+  optional uint32 bms_alm_state = 250;
+  optional uint32 bms_pro_state = 251;
+  optional uint32 bms_flt_state = 252;
+  optional uint32 bms_err_code = 253;
+  // bms_min_cell_vol and bms_max_cell_vol are reported in millivolts;
+  // mqtt_decode.py converts them to volts (*0.001) at decode time.
+  optional uint32 bms_min_cell_vol = 256;
+  optional uint32 bms_max_cell_vol = 257;
+  optional float cms_batt_vol = 264;
+  optional float cms_batt_amp = 265;
+  optional float cms_chg_req_vol = 266;
+  optional float cms_chg_req_amp = 267;
+  optional uint32 bms_overload_icon = 276;
+  optional uint32 bms_warn_icon = 277;
+  optional uint32 bms_high_temp_icon = 278;
+  optional uint32 bms_low_temp_icon = 279;
+  optional uint32 bms_limit_icon = 280;
+  optional uint32 bms_alm_state_2 = 291;
+  optional uint32 bms_pro_state_2 = 292;
+  optional int32 display_property_full_upload_period = 293;
+  optional int32 display_property_incremental_upload_period = 294;
+  optional int32 runtime_property_full_upload_period = 295;
+  optional int32 runtime_property_incremental_upload_period = 296;
+  optional float temp_pv = 379;
+  optional float plug_in_info_pv_vol = 380;
+  optional float plug_in_info_pv_amp = 381;
+  optional float temp_pv2 = 440;
+  optional float plug_in_info_pv2_vol = 442;
+  optional float plug_in_info_dcp_vol = 443;
+  optional int32 pd_dcdc_comm_err = 444;
+  optional int32 pd_inv_comm_err = 445;
+  optional uint32 dcdc_firm_ver = 446;
+  optional uint32 inv_firm_ver = 447;
+  optional float plug_in_info_dcp_amp = 448;
+  optional RuntimeStatisticsRecordList runtime_statistics_sum = 464;
+}
+
+// (cmd_func=254, cmd_id=21)
+message DisplayPropertyUpload {
+  optional uint32 errcode = 1;
+  optional float pow_in_sum_w = 3;
+  optional float pow_out_sum_w = 4;
+  optional uint32 lcd_light = 5;
+  optional int32 energy_backup_en = 7;
+  optional uint32 energy_backup_start_soc = 8;
+  optional float pow_get_qcusb1 = 9;
+  optional float pow_get_qcusb2 = 10;
+  optional float pow_get_typec1 = 11;
+  optional float pow_get_typec2 = 12;
+  optional uint32 flow_info_qcusb1 = 13;
+  optional uint32 flow_info_qcusb2 = 14;
+  optional uint32 flow_info_typec1 = 15;
+  optional uint32 flow_info_typec2 = 16;
+  optional uint32 dev_standby_time = 17;
+  optional uint32 screen_off_time = 18;
+  optional uint32 ac_standby_time = 19;
+  optional uint32 dc_standby_time = 20;
+  optional int32 ac_always_on_flag = 22;
+  optional uint32 ac_always_on_mini_soc = 23;
+  optional int32 xboost_en = 25;
+  optional uint32 pcs_fan_level = 30;
+  optional uint32 flow_info_12v = 33;
+  optional float pow_get_12v = 37;
+  optional uint32 flow_info_ac2dc = 45;
+  optional uint32 flow_info_dc2ac = 46;
+  optional uint32 flow_info_ac_in = 47;
+  optional float pow_get_ac = 53;
+  optional float pow_get_ac_in = 54;
+  optional uint32 plug_in_info_ac_in_flag = 61;
+  optional uint32 plug_in_info_ac_in_feq = 62;
+  optional float pow_get_pv2 = 70;
+  optional uint32 plug_in_info_pv2_dc_amp_max = 80;
+  optional uint32 plug_in_info_pv2_chg_amp_max = 81;
+  optional uint32 plug_in_info_pv2_chg_vol_max = 82;
+  optional AC_IN_CHG_MODE plug_in_info_ac_in_chg_mode = 124;
+  optional PvDcChgSettingList pv_dc_chg_setting_list = 125;
+  optional int32 utc_timezone = 133;
+  optional string utc_timezone_id = 134;
+  optional int32 utc_set_mode = 135;
+  optional PvChgMaxList plug_in_info_pv_chg_max_list = 136;
+  optional PvChgMaxList plug_in_info_pv2_chg_max_list = 137;
+  optional uint32 bms_err_code = 140;
+  optional WirelessCoordinateList wireless_coordinate_dev_list = 142;
+  optional int32 wireless_oil_self_start = 143;
+  optional uint32 wireless_oil_on_soc = 144;
+  optional uint32 wireless_oil_off_soc = 145;
+  optional int32 bypass_out_disable = 146;
+  optional int32 output_power_off_memory = 147;
+  optional uint32 flow_info_bms_dsg = 152;
+  optional uint32 flow_info_bms_chg = 153;
+  optional float pow_get_bms = 158;
+  optional uint32 fast_charge_switch = 182;
+  optional int32 en_beep = 195;
+  optional int32 plug_in_info_ac_charger_flag = 202;
+  optional uint32 plug_in_info_ac_in_chg_pow_max = 209;
+  optional uint32 ac_out_freq = 211;
+  optional uint32 dev_sleep_state = 212;
+  optional uint32 pd_err_code = 213;
+  optional SetTimeTaskWrite time_task_current = 219;
+  optional uint32 pcs_fan_err_flag = 226;
+  optional uint32 plug_in_info_ac_out_dsg_pow_max = 238;
+  optional float bms_batt_soc = 242;
+  optional float bms_batt_soh = 243;
+  optional uint32 bms_design_cap = 248;
+  optional uint32 bms_dsg_rem_time = 254;
+  optional uint32 bms_chg_rem_time = 255;
+  optional int32 bms_min_cell_temp = 258;
+  optional int32 bms_max_cell_temp = 259;
+  optional int32 bms_min_mos_temp = 260;
+  optional int32 bms_max_mos_temp = 261;
+  optional float cms_batt_soc = 262;
+  optional float cms_batt_soh = 263;
+  optional uint32 cms_dsg_rem_time = 268;
+  optional uint32 cms_chg_rem_time = 269;
+  optional uint32 cms_max_chg_soc = 270;
+  optional uint32 cms_min_dsg_soc = 271;
+  optional uint32 cms_oil_on_soc = 272;
+  optional uint32 cms_oil_off_soc = 273;
+  optional int32 cms_oil_self_start = 274;
+  optional uint32 cms_bms_run_state = 275;
+  optional uint32 bms_chg_dsg_state = 281;
+  optional uint32 cms_chg_dsg_state = 282;
+  optional uint32 time_task_conflict_flag = 285;
+  optional uint32 time_task_change_cnt = 286;
+  optional float pow_get_dc = 297;
+  optional uint32 plug_in_info_pv_dc_amp_max = 356;
+  optional uint32 flow_info_pv = 360;
+  optional float pow_get_pv = 361;
+  optional int32 plug_in_info_pv_flag = 362;
+  optional uint32 plug_in_info_pv_type = 363;
+  optional int32 plug_in_info_pv_charger_flag = 364;
+  optional uint32 plug_in_info_pv_chg_amp_max = 365;
+  optional uint32 plug_in_info_pv_chg_vol_max = 366;
+  optional uint32 flow_info_ac_out = 367;
+  optional float pow_get_ac_out = 368;
+  optional CfgEnergyStrategyOperateMode energy_strategy_operate_mode = 393;
+  optional uint32 self_powered_conflict_flag = 395;
+  optional uint32 tou_mode_conflict_flag = 396;
+  optional uint32 flow_info_pv2 = 414;
+  optional int32 plug_in_info_pv2_flag = 421;
+  optional uint32 plug_in_info_pv2_type = 422;
+  optional uint32 flow_info_dcp_in = 423;
+  optional uint32 flow_info_dcp_out = 424;
+  optional float pow_get_dcp = 425;
+  optional int32 plug_in_info_dcp_in_flag = 426;
+  optional uint32 plug_in_info_dcp_type = 427;
+  optional uint32 plug_in_info_dcp_detail = 428;
+  optional int32 plug_in_info_pv2_charger_flag = 430;
+  optional uint32 plug_in_info_dcp_dsg_chg_type = 431;
+  optional ResvInfo plug_in_info_dcp_resv = 432;
+  optional string plug_in_info_dcp_sn = 433;
+  optional uint32 plug_in_info_dcp_firm_ver = 434;
+  optional int32 plug_in_info_dcp_charger_flag = 435;
+  optional uint32 plug_in_info_dcp_run_state = 436;
+  optional uint32 dcdc_err_code = 437;
+  optional uint32 plug_in_info_dcp_err_code = 438;
+  optional uint32 inv_err_code = 450;
+  optional uint32 cms_batt_pow_out_max = 459;
+  optional uint32 cms_batt_pow_in_max = 460;
+  optional uint32 backup_reverse_soc = 461;
+  optional uint32 cms_batt_full_energy = 462;
+  optional int32 storm_pattern_enable = 467;
+  optional int32 storm_pattern_open_flag = 468;
+  optional uint32 storm_pattern_end_time = 469;
+  optional DisplayStatisticsRecordList display_statistics_sum = 463;
+}

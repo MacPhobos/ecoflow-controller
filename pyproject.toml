@@ -26,6 +26,8 @@ dependencies = [
     "typer>=0.12,<1.0",
     "rich>=13.7,<15.0",
     "python-dotenv>=1.0,<2.0",
+    "aiomqtt>=2.5.1",
+    "protobuf>=5.0,<7.0",
 ]
 
 [project.scripts]
@@ -41,6 +43,7 @@ dev = [
     "pytest-cov>=5.0,<7.0",
     "ruff>=0.6,<1.0",
     "pyright>=1.1.370,<2.0",
+    "grpcio-tools>=1.80.0",
 ]
 
 [build-system]
@@ -58,6 +61,11 @@ module-root = "src"
 line-length = 100
 target-version = "py312"
 src = ["src", "tests"]
+# Generated protobuf bindings — ruff shouldn't touch them.
+extend-exclude = [
+    "src/ecoflow_delta/proto/envelope_pb2.py",
+    "src/ecoflow_delta/proto/delta3plus_pb2.py",
+]
 
 [tool.ruff.lint]
 select = [
@@ -93,7 +101,17 @@ line-ending = "auto"
 # to strict once the codebase grows enough to justify the diff burden.
 [tool.pyright]
 include = ["src", "tests"]
-exclude = ["**/__pycache__", ".venv", "data", "samples"]
+# Exclude generated protobuf bindings — they trip basic-mode type checks
+# (partially-unknown protobuf descriptor internals) and are regenerated
+# by `make proto-gen` rather than edited by hand.
+exclude = [
+    "**/__pycache__",
+    ".venv",
+    "data",
+    "samples",
+    "src/ecoflow_delta/proto/envelope_pb2.py",
+    "src/ecoflow_delta/proto/delta3plus_pb2.py",
+]
 pythonVersion = "3.12"
 typeCheckingMode = "basic"
 reportMissingImports = "error"

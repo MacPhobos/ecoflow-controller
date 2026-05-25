@@ -1,0 +1,49 @@
+// EcoFlow MQTT envelope protobuf schema.
+//
+// Source: foxthefox/ioBroker.ecoflow-mqtt, lib/ecoflow_utils.js
+// (`protoSource` constant near the top of the file).
+//
+// Pinned upstream commit: d3ee05708d1801bb8eb67bf8703b88acc7f04d4b
+// URL: https://github.com/foxthefox/ioBroker.ecoflow-mqtt/blob/
+//      d3ee05708d1801bb8eb67bf8703b88acc7f04d4b/lib/ecoflow_utils.js
+//
+// Every MQTT payload on /app/device/property/<SN> starts with a HeaderMessage
+// containing one OR MORE Header entries (the upstream maintainer fixed the
+// "only-decode-first-header" bug in v1.4.5 — the loop is critical).
+//
+// To regenerate the *_pb2.py files: `make proto-gen`
+
+syntax = "proto3";
+
+package ecoflow_delta;
+
+message Header {
+  optional bytes pdata = 1;
+  optional int32 src = 2;
+  optional int32 dest = 3;
+  optional int32 d_src = 4;
+  optional int32 d_dest = 5;
+  optional int32 enc_type = 6;
+  optional int32 check_type = 7;
+  optional int32 cmd_func = 8;
+  optional int32 cmd_id = 9;
+  optional int32 data_len = 10;
+  optional int32 need_ack = 11;
+  optional int32 is_ack = 12;
+  optional int32 seq = 14;
+  optional int32 product_id = 15;
+  optional int32 version = 16;
+  optional int32 payload_ver = 17;
+  optional int32 time_snap = 18;
+  optional int32 is_rw_cmd = 19;
+  optional int32 is_queue = 20;
+  optional int32 ack_type = 21;
+  optional string code = 22;
+  optional string from = 23;
+  optional string module_sn = 24;
+  optional string device_sn = 25;
+}
+
+message HeaderMessage {
+  repeated Header header = 1;
+}
