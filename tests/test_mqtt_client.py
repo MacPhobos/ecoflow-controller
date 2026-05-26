@@ -26,6 +26,8 @@ import pytest
 
 from ecoflow_delta.mqtt_auth import MqttCredentials
 from ecoflow_delta.mqtt_client import (
+    JSON_OFFLINE_TYPE_NAME,
+    JSON_QUOTA_TYPE_NAME,
     StreamStats,
     _repolling_loop,
     get_reply_topic,
@@ -216,6 +218,186 @@ class TestStreamTelemetrySubscriptions:
         assert any(t == "/app/9999/SN1234/thing/property/get" for t, _, _ in published)
 
 
+class TestStreamTelemetryJsonBranch:
+    """Cover the JSON request_format end-to-end through the message loop.
+
+    These tests use the same fake-aiomqtt scaffolding as
+    ``TestStreamTelemetrySubscriptions`` but with a pre-seeded JSON
+    reply on the message queue so we can prove:
+
+    * ``request_format='json'`` publishes JSON bytes (not protobuf).
+    * QoS 1 is used (tolwi alignment).
+    * A JSON ``online=1`` reply surfaces as a ``JsonQuotaData``
+      DecodedMessage that the caller would treat as routable telemetry.
+    * A JSON ``online=0`` reply increments ``stats.device_offline_count``
+      and surfaces as ``JsonOfflineMarker``.
+    """
+
+    def _build_runner(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        reply_payload: bytes,
+        request_format: str,
+    ) -> tuple[list[Any], list[tuple[str, bytes, int]], StreamStats]:
+        """Run stream_telemetry with one canned reply on the wire.
+
+        Returns (decoded_messages, published, stats).
+        """
+        published: list[tuple[str, bytes, int]] = []
+        decoded_out: list[Any] = []
+
+        class _Msg:
+            topic = "/app/9999/SN1234/thing/property/get_reply"
+            payload = reply_payload
+
+        class _FakeMessages:
+            _emitted = False
+
+            def __aiter__(self) -> Any:
+                return self
+
+            async def __anext__(self) -> Any:
+                # Yield exactly one canned reply, then stop the loop.
+                if not self._emitted:
+                    self._emitted = True
+                    return _Msg()
+                raise StopAsyncIteration
+
+        class _FakeClient:
+            messages = _FakeMessages()
+
+            async def subscribe(self, topic: str) -> None:
+                pass
+
+            async def publish(self, topic: str, payload: bytes, qos: int = 0) -> None:
+                published.append((topic, bytes(payload), qos))
+
+        class _FakeCtx:
+            async def __aenter__(self) -> _FakeClient:
+                return _FakeClient()
+
+            async def __aexit__(self, *args: Any) -> None:
+                pass
+
+        def fake_open(credentials: MqttCredentials) -> _FakeCtx:
+            return _FakeCtx()
+
+        monkeypatch.setattr("ecoflow_delta.mqtt_client.open_mqtt_client", fake_open)
+
+        creds = MqttCredentials(
+            host="x",
+            port=1,
+            protocol="mqtts",
+            username="u",
+            password="p",
+            user_id="9999",
+        )
+        stats = StreamStats()
+
+        async def runner() -> None:
+            stream = stream_telemetry(
+                creds,
+                "SN1234",
+                stats=stats,
+                request_format=request_format,  # type: ignore[arg-type]
+            )
+            async for d in stream:
+                decoded_out.append(d)
+
+        asyncio.run(runner())
+        return decoded_out, published, stats
+
+    def test_json_format_publishes_json_bytes_at_qos_1(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A canned online reply just so the loop has something to
+        # consume; the assertion focus is on the OUTGOING publish.
+        reply = b'{"data":{"online":1,"quotaMap":{"pd.soc":50}},"operateType":"latestQuotas"}'
+        _decoded, published, _stats = self._build_runner(
+            monkeypatch, reply_payload=reply, request_format="json"
+        )
+        # Exactly one publish (the initial latestQuotas request).
+        assert len(published) == 1
+        topic, payload, qos = published[0]
+        # Publishes to the /get topic per the upstream URL shape.
+        assert topic == "/app/9999/SN1234/thing/property/get"
+        # QoS 1 — tolwi alignment.
+        assert qos == 1
+        # Bytes are valid JSON with the tolwi-shape keys.
+        import json as _json
+
+        parsed = _json.loads(payload)
+        assert parsed["operateType"] == "latestQuotas"
+        assert parsed["from"] == "HomeAssistant"
+        assert parsed["version"] == "1.1"
+        assert isinstance(parsed["id"], str)
+
+    def test_protobuf_format_still_publishes_protobuf_bytes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # When the user explicitly picks --request-format protobuf, the
+        # legacy protobuf encoder must still be invoked. Verify by
+        # asserting the published payload is NOT JSON.
+        reply = b'{"data":{"online":1,"quotaMap":{"pd.soc":50}},"operateType":"latestQuotas"}'
+        _decoded, published, _stats = self._build_runner(
+            monkeypatch, reply_payload=reply, request_format="protobuf"
+        )
+        assert len(published) == 1
+        _topic, payload, qos = published[0]
+        assert qos == 1
+        # Protobuf bytes don't parse as JSON. Catch both
+        # JSONDecodeError (well-formed UTF-8 but wrong shape) AND
+        # UnicodeDecodeError (raw protobuf often contains bytes that
+        # aren't valid UTF-8 at all).
+        import json as _json
+
+        try:
+            _json.loads(payload)
+            json_parseable = True
+        except (_json.JSONDecodeError, UnicodeDecodeError):
+            json_parseable = False
+        assert not json_parseable, "protobuf payload should not be valid JSON"
+
+    def test_online_json_reply_surfaces_as_routable_telemetry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # online=1 reply: must arrive as JsonQuotaData with the data
+        # dict surfaced. This is what clears the initial-timeout
+        # watchdog in the CLI.
+        reply = (
+            b'{"data":{"online":1,"quotaMap":{"pd.soc":87,"pd.outWatts":150}},'
+            b'"operateType":"latestQuotas","id":"99","version":"1.1"}'
+        )
+        decoded, _published, stats = self._build_runner(
+            monkeypatch, reply_payload=reply, request_format="json"
+        )
+        assert len(decoded) == 1
+        msg = decoded[0]
+        assert msg.type_name == JSON_QUOTA_TYPE_NAME
+        # The data dict must be surfaced verbatim.
+        assert msg.fields["online"] == 1
+        assert msg.fields["quotaMap"]["pd.soc"] == 87
+        # An online reply does NOT increment device_offline_count.
+        assert stats.device_offline_count == 0
+
+    def test_offline_json_reply_increments_device_offline_count(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # online=0 reply: must arrive as JsonOfflineMarker AND bump
+        # stats.device_offline_count so the timeout diagnostic can
+        # report "device offline" identically to the protobuf code=-2
+        # path.
+        reply = b'{"data":{"online":0},"operateType":"latestQuotas","id":"55","version":"1.1"}'
+        decoded, _published, stats = self._build_runner(
+            monkeypatch, reply_payload=reply, request_format="json"
+        )
+        assert len(decoded) == 1
+        msg = decoded[0]
+        assert msg.type_name == JSON_OFFLINE_TYPE_NAME
+        assert stats.device_offline_count == 1
+
+
 class _FakeMqttClient:
     """Minimal stand-in for aiomqtt.Client that records publish calls.
 
@@ -273,10 +455,12 @@ class TestRepollingLoop:
         assert len(client.published) == 2
         assert stats.repolls_published == 2
 
-        # Each publish used the configured interval and topic.
+        # Each publish used the configured interval and topic. QoS pinned
+        # to 1 to mirror tolwi (api/ecoflow_mqtt.py:119); a regression
+        # to 0 would lose the broker-side PUBACK signal we now rely on.
         for published_topic, payload, qos in client.published:
             assert published_topic == topic
-            assert qos == 0
+            assert qos == 1
             # Payload is the latestQuotas wire bytes — non-empty.
             assert len(payload) > 0
 

@@ -56,11 +56,21 @@ from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from typing import Literal
 
 import aiomqtt
 
+from .json_request import (
+    DecodedJsonReply,
+    decode_json_get_reply,
+    encode_json_quota_request,
+)
 from .mqtt_auth import MqttCredentials, build_client_id
 from .mqtt_decode import DecodedMessage, decode_envelope, encode_latest_quotas_request
+
+# Public alias for the request-format selector. Mirrors the CLI flag
+# ``--request-format`` and is plumbed through ``stream_telemetry``.
+RequestFormat = Literal["json", "protobuf"]
 
 logger = logging.getLogger(__name__)
 
@@ -77,13 +87,26 @@ _SET_REPLY_TOPIC_TEMPLATE = "/app/{user_id}/{sn}/thing/property/set_reply"
 # universe without spilling into other accounts' traffic.
 _USER_WILDCARD_TEMPLATE = "/app/{user_id}/#"
 
-_KEEPALIVE_SECONDS = 60
+# Keepalive matches the tolwi hassio-ecoflow-cloud adapter exactly
+# (``api/ecoflow_mqtt.py:47`` —
+# ``self.__client.connect(..., keepalive=15)``). The shorter window keeps
+# the broker's per-session keepalive timer well within EcoFlow's observed
+# 30-60s NAT-rebind window; the previous 60s value occasionally lost the
+# session to a silent close that we wouldn't notice until the next
+# publish raised. Both values are within MQTT 3.1.1's legal range so the
+# change is functionally safe and lets us reproduce a known-good
+# wire-level cadence.
+_KEEPALIVE_SECONDS = 15
 
-# MQTT QoS for the latestQuotas publish. Upstream uses 0 (fire-and-forget)
-# which is appropriate because the broker either delivers the snapshot
-# back on /get_reply or it doesn't — there's no useful retry semantics
-# we'd gain from QoS 1.
-_REQUEST_QOS = 0
+# MQTT QoS for the latestQuotas publish. We match tolwi
+# (``api/ecoflow_mqtt.py:119`` — ``self.__client.publish(topic, message, 1)``)
+# at QoS 1. The original 0 (fire-and-forget) made it impossible to
+# distinguish "request never left the box" from "request reached the
+# broker and the broker decided not to forward it" — both showed up as
+# silence. QoS 1's PUBACK confirms the former; if the broker is then
+# silent, the failure is downstream of the broker, which is exactly the
+# signal the timeout-diagnostic needs.
+_REQUEST_QOS = 1
 
 
 def property_topic(device_sn: str) -> str:
@@ -221,6 +244,7 @@ async def stream_telemetry(
     stats: StreamStats | None = None,
     on_raw_message: Callable[[str, int], None] | None = None,
     poll_interval: float = 0.0,
+    request_format: RequestFormat = "json",
 ) -> AsyncGenerator[DecodedMessage, None]:
     """Async-generate decoded telemetry messages for ``device_sn``.
 
@@ -260,6 +284,20 @@ async def stream_telemetry(
         by long-running ``--continuous`` collection to mirror upstream's
         5-minute poll cadence — without it, an idle device would never
         get re-prompted after the initial publish.
+    request_format:
+        Wire format for the ``latestQuotas`` request. ``"json"`` (the
+        default) sends the UTF-8 JSON shape tolwi's ``DELTA_PRO_3``
+        inherits from ``BaseInternalDevice.get_quota_message``
+        (``custom_components/ecoflow_cloud/devices/__init__.py:203-211``);
+        replies on ``get_reply`` arrive as JSON and are decoded by
+        :func:`ecoflow_delta.json_request.decode_json_get_reply`.
+        ``"protobuf"`` sends the legacy protobuf-encoded request the
+        regular ``DELTA_3`` class uses (see
+        ``custom_components/ecoflow_cloud/devices/internal/delta3.py:539-549``);
+        replies are decoded by the existing protobuf pipeline. We default
+        to JSON because the D361 (DELTA 3 Plus) is asymmetric — it
+        inherits JSON, not protobuf, and our long-running ``code=-2``
+        diagnostic strongly suggests that's the activation signal.
 
     Notes
     -----
@@ -271,6 +309,15 @@ async def stream_telemetry(
     to retry. Wrapping in a higher-level retry/backoff is left to the
     CLI / poller layer because the right behavior depends on whether the
     caller is one-shot or long-running.
+
+    The decoder pipeline is "try JSON first, fall back to protobuf":
+    every received MQTT payload is fed through
+    :func:`decode_json_get_reply` (a fast JSON parse that fails cheaply
+    on protobuf bytes), and only on parse failure do we hand the bytes
+    to :func:`decode_envelope`. This keeps a single ``stream_telemetry``
+    surface for both wire shapes — a D361 in JSON mode can still receive
+    unsolicited protobuf push on ``/app/device/property/<SN>`` and have
+    it surface normally.
     """
     user_id = credentials.user_id
     push_topic = property_topic(device_sn)
@@ -308,9 +355,10 @@ async def stream_telemetry(
             logger.info("debug: also subscribed to wildcard %s", wildcard)
 
         if request_latest_quotas:
-            request_payload = encode_latest_quotas_request()
+            request_payload = _build_request_payload(request_format)
             logger.info(
-                "publishing latestQuotas request to %s (%d bytes, first 32 hex=%s)",
+                "publishing latestQuotas (format=%s) request to %s (%d bytes, first 32 hex=%s)",
+                request_format,
                 publish_topic,
                 len(request_payload),
                 request_payload[:32].hex(),
@@ -332,7 +380,13 @@ async def stream_telemetry(
         repolling_task: asyncio.Task[None] | None = None
         if poll_interval > 0 and request_latest_quotas:
             repolling_task = asyncio.create_task(
-                _repolling_loop(client, publish_topic, poll_interval, stats),
+                _repolling_loop(
+                    client,
+                    publish_topic,
+                    poll_interval,
+                    stats,
+                    request_format=request_format,
+                ),
                 name=f"ecoflow-repoll-{device_sn}",
             )
 
@@ -363,12 +417,30 @@ async def stream_telemetry(
                         type(payload).__name__,
                     )
                     continue
+
+                payload_bytes = bytes(payload)
+
+                # Step 1: try JSON decode. A successful parse means the
+                # broker sent us a tolwi-shaped JSON reply (the D361
+                # primary path). Failure means the bytes were protobuf or
+                # something else; we fall through to the protobuf
+                # decoder below. ``decode_json_get_reply`` returns None
+                # (never raises) for any non-JSON input.
+                json_reply = decode_json_get_reply(payload_bytes)
+                if json_reply is not None:
+                    for decoded in _json_reply_to_messages(json_reply, stats):
+                        yield decoded
+                    # Don't fall through to protobuf — a valid JSON
+                    # payload is mutually exclusive with a valid
+                    # protobuf payload at the wire level.
+                    continue
+
                 try:
                     # include_raw_payload_hex=True so the CLI can render
                     # hex in --debug. The cost is negligible (a single
                     # .hex() per unroutable header) and we don't want to
                     # re-decode just to get hex on demand.
-                    for decoded in decode_envelope(bytes(payload), include_raw_payload_hex=True):
+                    for decoded in decode_envelope(payload_bytes, include_raw_payload_hex=True):
                         # Update stats BEFORE yielding so a caller that
                         # aborts mid-stream still has accurate counters.
                         # Note: device-offline (code=-2) is checked FIRST
@@ -411,13 +483,19 @@ async def _repolling_loop(
     publish_topic: str,
     interval: float,
     stats: StreamStats | None,
+    *,
+    request_format: RequestFormat = "json",
 ) -> None:
     """Background task: publish a fresh latestQuotas every ``interval`` seconds.
 
     Sleeps ``interval`` first so the initial publish (already done by
     ``stream_telemetry``) and the first repoll don't fire back-to-back.
     Each repoll uses a fresh ``seq`` (derived from ``time.time()`` like
-    upstream's ``Date.now()``).
+    upstream's ``Date.now()`` for the protobuf path, or a random tolwi-
+    range int for the JSON path).
+
+    The ``request_format`` argument selects the wire shape; it defaults
+    to ``"json"`` to match the parent ``stream_telemetry`` default.
 
     Cancellation is the documented exit path — the caller cancels this
     task during stream teardown.
@@ -428,12 +506,23 @@ async def _repolling_loop(
         except asyncio.CancelledError:
             raise
 
-        # Hand the raw ms timestamp to the encoder; it applies the signed
-        # int32 wrap internally (matching upstream's protobufjs behavior).
-        seq_raw = int(time.time() * 1000)
-        payload = encode_latest_quotas_request(seq=seq_raw)
-        seq = seq_raw & 0xFFFFFFFF
-        seq = seq - 0x100000000 if seq >= 0x80000000 else seq
+        if request_format == "json":
+            # JSON path: tolwi-range random seq inside the encoder. We
+            # don't pin the seq here because the JSON encoder picks a
+            # fresh one per call, matching the random-each-time behavior
+            # of ``Message.gen_seq``.
+            payload = _build_request_payload("json")
+            seq_for_log: int | None = None
+        else:
+            # Protobuf path: hand the raw ms timestamp to the encoder;
+            # it applies the signed int32 wrap internally (matching
+            # upstream's protobufjs behavior).
+            seq_raw = int(time.time() * 1000)
+            payload = encode_latest_quotas_request(seq=seq_raw)
+            seq_for_log = seq_raw & 0xFFFFFFFF
+            if seq_for_log >= 0x80000000:
+                seq_for_log -= 0x100000000
+
         try:
             await client.publish(publish_topic, payload, qos=_REQUEST_QOS)
         except aiomqtt.MqttError as exc:
@@ -445,8 +534,96 @@ async def _repolling_loop(
 
         if stats is not None:
             stats.repolls_published += 1
-        logger.info(
-            "repoll: published latestQuotas (seq=%d, interval=%.1fs)",
-            seq,
-            interval,
+        if seq_for_log is None:
+            logger.info(
+                "repoll: published latestQuotas (format=%s, interval=%.1fs)",
+                request_format,
+                interval,
+            )
+        else:
+            logger.info(
+                "repoll: published latestQuotas (format=%s, seq=%d, interval=%.1fs)",
+                request_format,
+                seq_for_log,
+                interval,
+            )
+
+
+# ---------------------------------------------------------------------------
+# Helpers — payload construction and JSON-reply -> DecodedMessage conversion
+# ---------------------------------------------------------------------------
+
+
+def _build_request_payload(request_format: RequestFormat) -> bytes:
+    """Encode the ``latestQuotas`` request in the requested wire shape.
+
+    Centralized so the initial publish and the repolling loop both go
+    through the same dispatch and stay byte-compatible.
+    """
+    if request_format == "json":
+        return encode_json_quota_request()
+    # ``"protobuf"`` — keep the original path with a fresh time-based seq.
+    return encode_latest_quotas_request()
+
+
+# Synthetic ``type_name`` values for JSON-derived DecodedMessage emissions.
+# Public-ish so CLI rendering branches can match them by string equality
+# without importing constants from a sibling module's internals.
+JSON_OFFLINE_TYPE_NAME = "JsonOfflineMarker"
+JSON_QUOTA_TYPE_NAME = "JsonQuotaData"
+
+
+def _json_reply_to_messages(
+    reply: DecodedJsonReply,
+    stats: StreamStats | None,
+) -> list[DecodedMessage]:
+    """Convert a :class:`DecodedJsonReply` into one or more DecodedMessages.
+
+    We surface JSON replies through the same :class:`DecodedMessage`
+    channel as the protobuf path so downstream consumers (the CLI's
+    print/render logic, ``stream_telemetry``'s own counters) don't need
+    to know two shapes. The two synthetic ``type_name`` values keep the
+    JSON branch identifiable:
+
+    * ``"JsonOfflineMarker"`` — the cloud reports the device offline
+      (``data.online != 1`` per upstream rule). Counted in
+      ``stats.device_offline_count`` so the timeout diagnostic can
+      surface "device offline" identically to the protobuf code=-2
+      path.
+    * ``"JsonQuotaData"`` — a successful snapshot. ``fields`` holds the
+      ``data`` dict (typically ``{"online": 1, "quotaMap": {...}}``,
+      sometimes flat ``{"pd.soc": 87, ...}``). This is routable
+      telemetry — yielding it satisfies the initial-timeout watchdog in
+      the CLI.
+    """
+    if reply.is_offline:
+        if stats is not None:
+            stats.device_offline_count += 1
+        # Carry just enough context for the diagnostic ("online" field
+        # and operate_type echo). Keep ``cmd_func``/``cmd_id`` at their
+        # default zeros — they're protobuf-only routing keys and have no
+        # meaning here.
+        return [
+            DecodedMessage(
+                cmd_func=0,
+                cmd_id=0,
+                type_name=JSON_OFFLINE_TYPE_NAME,
+                fields={
+                    "online": reply.online if reply.online is not None else 0,
+                    "operate_type": reply.operate_type,
+                },
+            )
+        ]
+
+    # Online path: surface the whole data dict. ``data`` is guaranteed
+    # non-None here because is_offline=False requires online == 1, which
+    # requires data is not None.
+    data = reply.data or {}
+    return [
+        DecodedMessage(
+            cmd_func=0,
+            cmd_id=0,
+            type_name=JSON_QUOTA_TYPE_NAME,
+            fields=dict(data),
         )
+    ]

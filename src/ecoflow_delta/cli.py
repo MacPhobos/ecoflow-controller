@@ -29,7 +29,13 @@ from .config import Settings
 from .errors import EcoFlowAPIError, EcoFlowError
 from .models import EcoFlowDevice, normalize_status
 from .mqtt_auth import get_mqtt_credentials
-from .mqtt_client import StreamStats, stream_telemetry
+from .mqtt_client import (
+    JSON_OFFLINE_TYPE_NAME,
+    JSON_QUOTA_TYPE_NAME,
+    RequestFormat,
+    StreamStats,
+    stream_telemetry,
+)
 from .mqtt_decode import DecodedMessage
 
 # Module-level logger. INFO-level messages here are surfaced to stderr
@@ -477,6 +483,18 @@ def mqtt_status(
             "internal logger to stderr."
         ),
     ),
+    request_format: str = typer.Option(
+        "json",
+        "--request-format",
+        help=(
+            "Wire format for the latestQuotas request: 'json' (default — "
+            "matches tolwi's known-working DELTA_PRO_3 / D361 path) or "
+            "'protobuf' (legacy). The DELTA 3 Plus appears to require "
+            "JSON for the cloud-side activation signal that prevents the "
+            "code=-2 'device offline' response we've otherwise been hitting. "
+            "Use 'protobuf' to A/B test against the original path."
+        ),
+    ),
 ) -> None:
     """Fetch live telemetry via MQTT for a DELTA 3 Plus (D361 series).
 
@@ -491,6 +509,10 @@ def mqtt_status(
         email, password = settings.require_mqtt_credentials()
     except EcoFlowError as exc:
         raise _fail(str(exc)) from exc
+
+    if request_format not in ("json", "protobuf"):
+        raise _fail(f"--request-format must be 'json' or 'protobuf' (got {request_format!r})")
+    typed_request_format: RequestFormat = "json" if request_format == "json" else "protobuf"
 
     if debug:
         _configure_debug_logging()
@@ -525,6 +547,7 @@ def mqtt_status(
                 reauth_interval=reauth_interval,
                 wake_probe_enabled=wake_probe,
                 wake_interval=wake_interval,
+                request_format=typed_request_format,
             )
         )
     except EcoFlowError as exc:
@@ -556,6 +579,7 @@ async def _run_mqtt_status(
     reauth_interval: float = 0.0,
     wake_probe_enabled: bool = False,
     wake_interval: float = 120.0,
+    request_format: RequestFormat = "json",
 ) -> None:
     """Authenticate, subscribe, and pretty-print decoded telemetry.
 
@@ -603,6 +627,7 @@ async def _run_mqtt_status(
             wake_probe_enabled=wake_probe_enabled,
             wake_interval=wake_interval,
             wake_probe_history=wake_probe_history,
+            request_format=request_format,
         )
         return
 
@@ -636,6 +661,7 @@ async def _run_mqtt_status(
                     wake_probe_enabled=wake_probe_enabled,
                     wake_interval=wake_interval,
                     wake_probe_history=wake_probe_history,
+                    request_format=request_format,
                 ),
                 timeout=reauth_interval,
             )
@@ -673,6 +699,7 @@ async def _run_one_session(
     wake_probe_enabled: bool = False,
     wake_interval: float = 120.0,
     wake_probe_history: list[WakeProbeResult] | None = None,
+    request_format: RequestFormat = "json",
 ) -> None:
     """Run one MQTT session: auth, connect, subscribe, stream.
 
@@ -718,6 +745,7 @@ async def _run_one_session(
         stats=stats,
         on_raw_message=_log_raw if debug else None,
         poll_interval=poll_interval,
+        request_format=request_format,
     )
 
     # Background wake-probe task — only active when both flags are set.
@@ -735,16 +763,17 @@ async def _run_one_session(
         first: DecodedMessage | None = None
         if first_session:
             # First cycle bounds the wait-for-first-routable-message by
-            # timeout. We render unroutable headers in --debug but they
-            # do NOT count as "first telemetry received" (otherwise an
-            # idle device's cloud-ACK envelopes would silently satisfy
-            # the timeout and suppress the diagnostic).
+            # timeout. We render unroutable headers (protobuf path) and
+            # JSON offline markers in --debug but they do NOT count as
+            # "first telemetry received" (otherwise an idle device's
+            # cloud-ACK envelopes or "online=0" JSON replies would
+            # silently satisfy the timeout and suppress the diagnostic).
             try:
                 async with asyncio.timeout(timeout):
                     async for decoded in stream:
-                        if decoded.type_name == "UnroutableHeader":
+                        if _is_non_telemetry_marker(decoded):
                             if debug:
-                                _print_unroutable_header(decoded)
+                                _print_non_telemetry_marker(decoded)
                             continue
                         first = decoded
                         break
@@ -763,9 +792,9 @@ async def _run_one_session(
         # Continuous loop (within this session). On a reauth cycle the
         # outer wait_for will cancel this when reauth_interval expires.
         async for decoded in stream:
-            if decoded.type_name == "UnroutableHeader":
+            if _is_non_telemetry_marker(decoded):
                 if debug:
-                    _print_unroutable_header(decoded)
+                    _print_non_telemetry_marker(decoded)
                 continue
             _print_decoded(decoded, raw=raw)
     finally:
@@ -873,6 +902,34 @@ async def _wake_probe_loop(
             # _do_wake_probe is supposed to catch everything; if it
             # doesn't, log and keep looping rather than killing the task.
             logger.warning("wake-probe loop iteration %d raised unexpectedly: %s", cycle, exc)
+
+
+def _is_non_telemetry_marker(decoded: DecodedMessage) -> bool:
+    """Return True if ``decoded`` is a control-plane envelope, not telemetry.
+
+    Three shapes count as non-telemetry:
+
+    * ``UnroutableHeader`` — the protobuf-path catch-all (cloud-ACK,
+      code=-2, unknown cmd_func/cmd_id). Pre-existing behavior.
+    * ``JsonOfflineMarker`` — the JSON-path "device offline" reply
+      (``data.online != 1``). Semantic twin of code=-2 in the protobuf
+      path.
+    * ``JsonQuotaData`` is NOT in this list — it's the JSON-path
+      successful telemetry payload and should clear the watchdog.
+    """
+    return decoded.type_name in ("UnroutableHeader", JSON_OFFLINE_TYPE_NAME)
+
+
+def _print_non_telemetry_marker(decoded: DecodedMessage) -> None:
+    """Dispatch to the right --debug rendering for a non-telemetry marker."""
+    if decoded.type_name == JSON_OFFLINE_TYPE_NAME:
+        online = decoded.fields.get("online", "?")
+        _err_console.print(
+            f"[yellow]<- JSON device offline (data.online={online}, "
+            "operate_type=latestQuotas)[/yellow]"
+        )
+        return
+    _print_unroutable_header(decoded)
 
 
 def _print_unroutable_header(decoded: DecodedMessage) -> None:
@@ -1047,7 +1104,17 @@ def _print_decoded(decoded: DecodedMessage, *, raw: bool) -> None:
     a small curated set per inner type. The curated set is intentionally
     short — it's the "did the connection work?" view, not the full data
     dictionary.
+
+    JSON-derived messages (``type_name == "JsonQuotaData"``) use a
+    different rendering — there is no protobuf cmd_func/cmd_id, and the
+    DELTA_PRO_3's JSON snapshot uses EcoFlow's hierarchical dotted key
+    names (``pd.soc``, ``bms_emsStatus.maxChargeSoc``, etc.) that group
+    naturally by prefix.
     """
+    if decoded.type_name == JSON_QUOTA_TYPE_NAME:
+        _print_json_quota_data(decoded)
+        return
+
     title = (
         f"{decoded.type_name} "
         f"(cmd_func={decoded.cmd_func}, cmd_id={decoded.cmd_id}, "
@@ -1070,6 +1137,67 @@ def _print_decoded(decoded: DecodedMessage, *, raw: bool) -> None:
     for k, v in fields_to_show:
         table.add_row(k, v)
     _console.print(table)
+
+
+def _print_json_quota_data(decoded: DecodedMessage) -> None:
+    """Render a JSON ``latestQuotas`` snapshot as one or more Rich tables.
+
+    Two layout strategies depending on the reply's actual shape:
+
+    * If the dict has a ``quotaMap`` key (tolwi's documented shape per
+      ``BaseInternalDevice._prepare_data_get_reply_topic``), we render
+      the contents of ``quotaMap`` grouped by dotted-prefix (``pd.*``,
+      ``bms_emsStatus.*``, ``mppt.*``, etc.). Each group becomes its
+      own table for readability.
+
+    * If the dict is already flat (``{"pd.soc": 87, ...}``) — sometimes
+      observed in the wild as a hoisted variant — we group those keys
+      the same way directly.
+
+    Empty / unrecognized shapes fall back to a single dump table.
+    """
+    data = decoded.fields
+
+    if "quotaMap" in data and isinstance(data["quotaMap"], dict):
+        quota_map = data["quotaMap"]
+        title_prefix = f"JsonQuotaData (online={data.get('online', '?')})"
+    elif any(isinstance(k, str) and "." in k for k in data):
+        # Flat hoisted form: the top-level dict already contains the
+        # dotted keys we'd otherwise find inside quotaMap.
+        quota_map = data
+        title_prefix = "JsonQuotaData"
+    else:
+        # Unrecognized — just dump everything as one table so the user
+        # can see what the broker actually sent.
+        table = Table(title="JsonQuotaData (unrecognized shape)")
+        table.add_column("field", style="cyan")
+        table.add_column("value", style="white")
+        for k, v in sorted(data.items()):
+            table.add_row(str(k), _stringify_field(v))
+        _console.print(table)
+        return
+
+    # Group keys by dotted-prefix. Keys with no dot go into a synthetic
+    # "(top-level)" group so they're still rendered.
+    grouped: dict[str, list[tuple[str, Any]]] = {}
+    for key, value in quota_map.items():
+        key_str = str(key)
+        prefix = key_str.split(".", 1)[0] if "." in key_str else "(top-level)"
+        grouped.setdefault(prefix, []).append((key_str, value))
+
+    if not grouped:
+        _console.print(f"[yellow]{title_prefix}[/yellow] [dim](empty quotaMap)[/dim]")
+        return
+
+    # Render one Rich table per prefix group, sorted by group name so
+    # output is stable across runs.
+    for prefix in sorted(grouped.keys()):
+        table = Table(title=f"{title_prefix} — {prefix}.*")
+        table.add_column("field", style="cyan")
+        table.add_column("value", style="white")
+        for k, v in sorted(grouped[prefix], key=lambda kv: kv[0]):
+            table.add_row(k, _stringify_field(v))
+        _console.print(table)
 
 
 def _curated_fields_for(decoded: DecodedMessage) -> list[tuple[str, str]]:

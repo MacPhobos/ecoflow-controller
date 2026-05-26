@@ -157,16 +157,28 @@ async def get_mqtt_credentials(
 def build_client_id(user_id: str) -> str:
     """Construct a unique MQTT client identifier for this connection.
 
-    Format matches the upstream JS adapter: ``ANDROID_<uuid4>_<user_id>``.
-    The mobile app uses this prefix and the EcoFlow broker apparently
-    treats it as load-balancing metadata, so we keep the convention.
+    Format matches the upstream tolwi (hassio-ecoflow-cloud) adapter:
+    ``ANDROID_<32-hex-upper>_<user_id>``. Citation:
+    ``custom_components/ecoflow_cloud/api/private_api.py:57`` ::
+
+        self.mqtt_info.client_id = (
+            f"ANDROID_{str(uuid.random_uuid_hex()).upper()}_{self.user_id}"
+        )
+
+    where ``random_uuid_hex()`` is Home Assistant's helper that returns
+    a 32-character hex string (the same as ``uuid.uuid4().hex``). We
+    explicitly ``.upper()`` to keep the byte-for-byte parity with the
+    working tolwi client — the EcoFlow broker has not been observed to
+    reject lowercase UUIDs, but we have no reason to test that with our
+    activation hypothesis on the line.
 
     Per the upstream comment, each of (clientId, username, password) must
-    be longer than 18 characters or the broker rejects the CONNECT. The
-    UUID alone is 36 chars so this is satisfied by construction, but we
-    keep the user_id suffix to aid debugging on the broker side.
+    be longer than 18 characters or the broker rejects the CONNECT. A
+    32-hex-upper segment is 32 chars so this is satisfied by
+    construction; we keep the user_id suffix to aid debugging on the
+    broker side.
     """
-    return f"ANDROID_{uuid.uuid4()}_{user_id}"
+    return f"ANDROID_{uuid.uuid4().hex.upper()}_{user_id}"
 
 
 # ---------------------------------------------------------------------------

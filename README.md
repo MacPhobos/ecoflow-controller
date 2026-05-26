@@ -159,11 +159,40 @@ currently the only path to live data for that model.
 uv run ecoflow mqtt-status                        # one-shot, default 30s timeout
 uv run ecoflow mqtt-status --continuous           # stream until Ctrl+C
 uv run ecoflow mqtt-status --debug                # wire-level visibility
+uv run ecoflow mqtt-status --request-format protobuf   # A/B test legacy wire shape
 ```
 
 Requires `ECOFLOW_CONSUMER_EMAIL` and `ECOFLOW_CONSUMER_PASSWORD` in
 `.env` (the same credentials the official EcoFlow mobile app uses, not
 the developer Access/Secret key pair).
+
+### `--request-format` (JSON vs protobuf)
+
+The DELTA 3 Plus (D361 / `DELTA_PRO_3`) appears to require the JSON wire
+format for the `latestQuotas` request — the activation signal cloud-side
+that prevents the `code=-2` "device offline" response we'd otherwise
+hit. Citation: tolwi's hassio-ecoflow-cloud `DELTA_PRO_3` class
+(`custom_components/ecoflow_cloud/devices/internal/delta_pro_3.py`) does
+**not** override `get_quota_message`, so it inherits the JSON default
+from `BaseInternalDevice.get_quota_message`
+(`custom_components/ecoflow_cloud/devices/__init__.py:203-211`). The
+regular `DELTA_3` class **does** override to protobuf
+(`internal/delta3.py:539-549`). The asymmetry is deliberate.
+
+* `--request-format json` (the default) sends UTF-8 JSON matching
+  tolwi's known-working DELTA_PRO_3 path. Replies arrive as JSON on
+  `/app/<userId>/<SN>/thing/property/get_reply` and are surfaced as
+  `JsonQuotaData` (online) or `JsonOfflineMarker` (offline) decoded
+  messages.
+* `--request-format protobuf` sends the legacy protobuf-encoded request
+  we shipped first. Useful for A/B testing — if JSON doesn't help, this
+  flag lets you confirm the protobuf path still works for any
+  protobuf-friendly EcoFlow device on the account.
+
+If neither format produces telemetry, we've empirically exhausted the
+protocol-level levers we know about and the next step is the "must open
+the EcoFlow app to re-activate" wall described under "Failure modes"
+below.
 
 ## MQTT telemetry behavior
 

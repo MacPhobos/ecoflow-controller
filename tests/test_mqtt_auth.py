@@ -234,6 +234,20 @@ class TestBuildClientId:
         b = build_client_id("1")
         assert a != b
 
+    def test_middle_segment_is_32_hex_upper_no_dashes(self) -> None:
+        # Citation: tolwi's
+        # ``custom_components/ecoflow_cloud/api/private_api.py:57`` uses
+        # ``uuid.random_uuid_hex().upper()`` which produces a 32-char
+        # upper-hex string with NO dashes. Our previous format included
+        # dashes (``uuid.uuid4()``); a regression would silently break
+        # the byte-shape parity with the working tolwi client.
+        client_id = build_client_id("12345")
+        middle = client_id[len("ANDROID_") : -len("_12345")]
+        assert len(middle) == 32, middle
+        assert "-" not in middle, middle
+        # All chars are upper-hex.
+        assert all(c in "0123456789ABCDEF" for c in middle), middle
+
 
 # ---------------------------------------------------------------------------
 # anyio backend
