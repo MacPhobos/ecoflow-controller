@@ -474,13 +474,31 @@ def mqtt_status(
         "--raw",
         help="Print every decoded field instead of the curated summary.",
     ),
+    quiet: bool = typer.Option(
+        False,
+        "--quiet",
+        help=(
+            "Suppress per-message stdout rendering for control-plane "
+            "messages (ACKs, offline markers). Only routable telemetry "
+            "(JsonQuotaData, DisplayPropertyUpload, RuntimePropertyUpload, "
+            "BMSHeartBeatReport, CMSHeartBeatReport) is printed. "
+            "ACKs and offline markers are still counted in stats and appear "
+            "in the final timeout/exit diagnostic. "
+            "Orthogonal to --debug: --debug controls aiomqtt wire logging on "
+            "stderr; --quiet controls our own per-message stdout rendering. "
+            "Both flags can be active simultaneously."
+        ),
+    ),
     debug: bool = typer.Option(
         False,
         "--debug",
         help=(
             "Enable wire-level debug: subscribe to /app/<userId>/# wildcard, "
             "log every incoming topic + byte length, and surface aiomqtt's "
-            "internal logger to stderr."
+            "internal logger to stderr. "
+            "Orthogonal to --quiet: --debug controls aiomqtt wire logging on "
+            "stderr; --quiet controls our own per-message stdout rendering. "
+            "Both flags can be active simultaneously."
         ),
     ),
     request_format: str = typer.Option(
@@ -543,6 +561,7 @@ def mqtt_status(
                 continuous=continuous,
                 raw=raw,
                 debug=debug,
+                quiet=quiet,
                 poll_interval=resolved_poll_interval,
                 reauth_interval=reauth_interval,
                 wake_probe_enabled=wake_probe,
@@ -575,6 +594,7 @@ async def _run_mqtt_status(
     continuous: bool,
     raw: bool,
     debug: bool,
+    quiet: bool = False,
     poll_interval: float = 0.0,
     reauth_interval: float = 0.0,
     wake_probe_enabled: bool = False,
@@ -621,6 +641,7 @@ async def _run_mqtt_status(
             continuous=continuous,
             raw=raw,
             debug=debug,
+            quiet=quiet,
             poll_interval=poll_interval,
             stats=stats,
             first_session=True,
@@ -655,6 +676,7 @@ async def _run_mqtt_status(
                     continuous=True,  # always continuous within a reauth window
                     raw=raw,
                     debug=debug,
+                    quiet=quiet,
                     poll_interval=poll_interval,
                     stats=stats,
                     first_session=first_session,
@@ -693,6 +715,7 @@ async def _run_one_session(
     continuous: bool,
     raw: bool,
     debug: bool,
+    quiet: bool = False,
     poll_interval: float,
     stats: StreamStats,
     first_session: bool,
@@ -772,7 +795,12 @@ async def _run_one_session(
                 async with asyncio.timeout(timeout):
                     async for decoded in stream:
                         if _is_non_telemetry_marker(decoded):
-                            if debug:
+                            # --quiet suppresses per-message stderr rendering
+                            # of control-plane markers (ACKs, offline). Stats
+                            # are still updated upstream (in stream_telemetry
+                            # and _json_reply_to_messages) and will appear in
+                            # the final timeout/exit diagnostic.
+                            if debug and not quiet:
                                 _print_non_telemetry_marker(decoded)
                             continue
                         first = decoded
@@ -793,7 +821,9 @@ async def _run_one_session(
         # outer wait_for will cancel this when reauth_interval expires.
         async for decoded in stream:
             if _is_non_telemetry_marker(decoded):
-                if debug:
+                # --quiet suppresses per-message stderr rendering of
+                # control-plane markers. Counts still accumulate.
+                if debug and not quiet:
                     _print_non_telemetry_marker(decoded)
                 continue
             _print_decoded(decoded, raw=raw)

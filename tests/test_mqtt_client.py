@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -29,6 +29,7 @@ from ecoflow_delta.mqtt_client import (
     JSON_OFFLINE_TYPE_NAME,
     JSON_QUOTA_TYPE_NAME,
     StreamStats,
+    _is_echo_topic,
     _repolling_loop,
     get_reply_topic,
     get_topic,
@@ -585,3 +586,277 @@ class TestReauthBackoff:
         # Backoff sequence: 1, 2, 4, 8, 16, 32, 60, 60, 60, 60.
         # The 7th backoff would naturally be 64s but is capped to 60s.
         assert sleep_calls == [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0, 60.0]
+
+
+class TestIsEchoTopic:
+    """Unit tests for the _is_echo_topic helper (Option A filter).
+
+    The echo filter is the primary defence against a false-positive
+    JsonOfflineMarker caused by the broker looping our own outbound
+    latestQuotas request back to us on the /get subscription. These
+    tests pin the exact set of topic suffixes that must be filtered and
+    confirm that reply topics (get_reply, set_reply) and the push topic
+    (device/property/<SN>) pass through.
+    """
+
+    # Topics that carry outbound requests and MUST be treated as echoes.
+    _ECHO_TOPICS: ClassVar[list[str]] = [
+        "/app/9999/SN1234/thing/property/get",
+        "/app/1813990580612292609/P351ZAH4PGCJ0425/thing/property/get",
+        "/app/9999/SN1234/thing/property/set",
+        "/app/1813990580612292609/P351ZAH4PGCJ0425/thing/property/set",
+    ]
+
+    # Topics that carry replies and MUST NOT be treated as echoes.
+    _REPLY_TOPICS: ClassVar[list[str]] = [
+        "/app/9999/SN1234/thing/property/get_reply",
+        "/app/9999/SN1234/thing/property/set_reply",
+        "/app/device/property/SN1234",
+        "/app/9999/#",
+    ]
+
+    def test_get_topic_is_echo(self) -> None:
+        assert _is_echo_topic("/app/9999/SN1234/thing/property/get") is True
+
+    def test_set_topic_is_echo(self) -> None:
+        assert _is_echo_topic("/app/9999/SN1234/thing/property/set") is True
+
+    def test_get_reply_is_not_echo(self) -> None:
+        assert _is_echo_topic("/app/9999/SN1234/thing/property/get_reply") is False
+
+    def test_set_reply_is_not_echo(self) -> None:
+        assert _is_echo_topic("/app/9999/SN1234/thing/property/set_reply") is False
+
+    def test_push_topic_is_not_echo(self) -> None:
+        assert _is_echo_topic("/app/device/property/SN1234") is False
+
+    def test_wildcard_topic_is_not_echo(self) -> None:
+        assert _is_echo_topic("/app/9999/#") is False
+
+    def test_all_echo_topics_classified_correctly(self) -> None:
+        for topic in self._ECHO_TOPICS:
+            assert _is_echo_topic(topic) is True, f"expected echo: {topic}"
+
+    def test_all_reply_topics_pass_through(self) -> None:
+        for topic in self._REPLY_TOPICS:
+            assert _is_echo_topic(topic) is False, f"expected pass-through: {topic}"
+
+
+class TestStreamTelemetryEchoFilter:
+    """Verify that messages arriving on /get and /set topics are silently
+    skipped by stream_telemetry — they do NOT yield any DecodedMessage and
+    do NOT increment device_offline_count.
+
+    This is the regression guard for the false-positive JsonOfflineMarker
+    described in the bug report: the broker echoes our outbound
+    latestQuotas JSON request back to us on the /get subscription; without
+    the echo filter, decode_json_get_reply would parse the request, find
+    no 'data' key, and (mis)classify it as an offline device.
+    """
+
+    def _build_runner(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        topic: str,
+        payload: bytes,
+        debug: bool = False,
+    ) -> tuple[list[Any], StreamStats, list[str]]:
+        """Deliver one message on ``topic`` through stream_telemetry.
+
+        Returns (decoded_messages, stats, debug_log_lines).
+        """
+        decoded_out: list[Any] = []
+        debug_lines: list[str] = []
+
+        class _Msg:
+            pass
+
+        msg = _Msg()
+        msg.topic = topic  # type: ignore[attr-defined]
+        msg.payload = payload  # type: ignore[attr-defined]
+
+        class _FakeMessages:
+            _emitted = False
+
+            def __aiter__(self) -> Any:
+                return self
+
+            async def __anext__(self) -> Any:
+                if not self._emitted:
+                    self._emitted = True
+                    return msg
+                raise StopAsyncIteration
+
+        class _FakeClient:
+            messages = _FakeMessages()
+
+            async def subscribe(self, topic: str) -> None:
+                pass
+
+            async def publish(self, topic: str, payload: bytes, qos: int = 0) -> None:
+                pass
+
+        class _FakeCtx:
+            async def __aenter__(self) -> _FakeClient:
+                return _FakeClient()
+
+            async def __aexit__(self, *args: Any) -> None:
+                pass
+
+        def fake_open(credentials: MqttCredentials) -> _FakeCtx:
+            return _FakeCtx()
+
+        monkeypatch.setattr("ecoflow_delta.mqtt_client.open_mqtt_client", fake_open)
+
+        import logging
+
+        class _Capture(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                debug_lines.append(record.getMessage())
+
+        capture = _Capture()
+        capture.setLevel(logging.DEBUG)
+        import logging as _logging
+
+        mqtt_logger = _logging.getLogger("ecoflow_delta.mqtt_client")
+        old_level = mqtt_logger.level
+        mqtt_logger.setLevel(logging.DEBUG)
+        mqtt_logger.addHandler(capture)
+
+        creds = MqttCredentials(
+            host="x",
+            port=1,
+            protocol="mqtts",
+            username="u",
+            password="p",
+            user_id="9999",
+        )
+        stats = StreamStats()
+
+        async def runner() -> None:
+            stream = stream_telemetry(
+                creds,
+                "SN1234",
+                stats=stats,
+                request_format="json",
+            )
+            async for d in stream:
+                decoded_out.append(d)
+
+        asyncio.run(runner())
+
+        # Clean up logger
+        mqtt_logger.removeHandler(capture)
+        mqtt_logger.setLevel(old_level)
+
+        return decoded_out, stats, debug_lines
+
+    def test_echo_on_get_topic_yields_no_message(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # A 113-byte JSON latestQuotas request echoed back on /get must
+        # produce ZERO decoded messages (no JsonOfflineMarker, no anything).
+        import json as _json
+
+        echo_payload = _json.dumps(
+            {
+                "from": "HomeAssistant",
+                "id": "999912345",
+                "version": "1.1",
+                "moduleType": 0,
+                "operateType": "latestQuotas",
+                "params": {},
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+        decoded, _stats, _debug = self._build_runner(
+            monkeypatch,
+            topic="/app/9999/SN1234/thing/property/get",
+            payload=echo_payload,
+        )
+        assert decoded == [], "echo on /get must not yield any decoded message"
+
+    def test_echo_on_get_topic_does_not_increment_device_offline_count(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The false-positive: without the echo filter, device_offline_count
+        # would be 1. With it, the message is dropped before decoding.
+        import json as _json
+
+        echo_payload = _json.dumps(
+            {
+                "from": "HomeAssistant",
+                "id": "999954321",
+                "version": "1.1",
+                "moduleType": 0,
+                "operateType": "latestQuotas",
+                "params": {},
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+        _decoded, stats, _debug = self._build_runner(
+            monkeypatch,
+            topic="/app/9999/SN1234/thing/property/get",
+            payload=echo_payload,
+        )
+        assert stats.device_offline_count == 0, (
+            "echo on /get must NOT increment device_offline_count; "
+            "a false-positive would mis-report the device as offline"
+        )
+
+    def test_echo_on_get_topic_is_visible_in_debug_log(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # In --debug mode (log level DEBUG), the skipped echo must still
+        # be surfaced as a DEBUG log line so operators can confirm the
+        # echo is happening without it affecting stats or rendering.
+        import json as _json
+
+        echo_payload = _json.dumps(
+            {"from": "HomeAssistant", "id": "999900001", "operateType": "latestQuotas"},
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+        _decoded, _stats, debug_lines = self._build_runner(
+            monkeypatch,
+            topic="/app/9999/SN1234/thing/property/get",
+            payload=echo_payload,
+        )
+        # At least one DEBUG line must mention "echo" or "skipping echo"
+        # so an operator piping --debug can spot the loopback.
+        echo_lines = [line for line in debug_lines if "echo" in line.lower()]
+        assert echo_lines, (
+            "expected a DEBUG log line containing 'echo' when a message arrives "
+            "on a /get topic; got debug lines: " + str(debug_lines)
+        )
+
+    def test_echo_on_set_topic_also_skipped(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The same filter applies to /set — commands from another client
+        # or our own future set-command echoes should not be decoded as
+        # replies.
+        set_echo_payload = b'{"operateType":"someCommand","params":{}}'
+
+        decoded, stats, _debug = self._build_runner(
+            monkeypatch,
+            topic="/app/9999/SN1234/thing/property/set",
+            payload=set_echo_payload,
+        )
+        assert decoded == [], "echo on /set must not yield any decoded message"
+        assert stats.device_offline_count == 0
+
+    def test_get_reply_still_decoded_normally(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Confirming the inverse: a valid online JSON reply arriving on
+        # /get_REPLY must still be decoded and yield JsonQuotaData.
+        reply_payload = (
+            b'{"data":{"online":1,"quotaMap":{"pd.soc":75}},'
+            b'"operateType":"latestQuotas","id":"99","version":"1.1"}'
+        )
+        decoded, stats, _debug = self._build_runner(
+            monkeypatch,
+            topic="/app/9999/SN1234/thing/property/get_reply",
+            payload=reply_payload,
+        )
+        assert len(decoded) == 1
+        assert decoded[0].type_name == JSON_QUOTA_TYPE_NAME
+        assert stats.device_offline_count == 0

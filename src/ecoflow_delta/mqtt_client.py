@@ -72,6 +72,25 @@ from .mqtt_decode import DecodedMessage, decode_envelope, encode_latest_quotas_r
 # ``--request-format`` and is plumbed through ``stream_telemetry``.
 RequestFormat = Literal["json", "protobuf"]
 
+# Set of topic suffixes that carry OUTBOUND requests (i.e. our own
+# publishes echo'd back by the broker, or commands another client sent).
+# Per EcoFlow's convention, replies always land on ``…/get_reply`` and
+# ``…/set_reply``. Messages arriving on bare ``/get`` or ``/set`` are
+# therefore requests, not replies, and must NOT be fed to the reply
+# decoder — doing so would cause the JSON decoder to see our own
+# ``latestQuotas`` request echoed back, find no ``data`` key, and
+# (incorrectly) raise a ``JsonOfflineMarker``.
+#
+# Implementation note: we match by *suffix* rather than a full topic
+# string because ``stream_telemetry`` builds the topic strings
+# dynamically from user_id / device_sn at connection time. Using the
+# compile-time module constants (``_GET_TOPIC_TEMPLATE`` etc.) would
+# require passing the instantiated topic strings through here, which
+# would entangle the filter with the subscription setup. Suffix matching
+# is simpler, more readable, and resilient to future topic renaming — the
+# ``/get`` vs ``/get_reply`` distinction is stable EcoFlow convention.
+_ECHO_TOPIC_SUFFIXES: frozenset[str] = frozenset({"/thing/property/get", "/thing/property/set"})
+
 logger = logging.getLogger(__name__)
 
 # Topic templates. Format mirrors upstream exactly — see the docstring.
@@ -420,6 +439,38 @@ async def stream_telemetry(
 
                 payload_bytes = bytes(payload)
 
+                # Option A — topic-based echo filter.
+                #
+                # EcoFlow's broker sometimes echoes our own outbound
+                # ``latestQuotas`` JSON request back to us via the ``/get``
+                # subscription (and may do the same on ``/set``). Per
+                # EcoFlow's own convention, *replies* always arrive on
+                # ``…/get_reply`` and ``…/set_reply``; anything that lands
+                # on the bare ``/get`` or ``/set`` suffix is an outbound
+                # request (ours or another client's on the same userId).
+                #
+                # We must NOT feed these echo payloads to decode_json_get_reply:
+                # the decoder would see a JSON object with no ``data`` key,
+                # compute ``data.online != 1 → True``, and emit a spurious
+                # ``JsonOfflineMarker`` (false positive observed in field logs).
+                #
+                # Instead: skip the decode path entirely for echo topics.
+                # In ``--debug`` mode the ``on_raw_message`` callback above
+                # already logged the topic + byte-count, which is sufficient
+                # to confirm the echo is happening. We additionally emit a
+                # single DEBUG log line here with the first 32 bytes so an
+                # operator with full DEBUG output can see the request content
+                # without it cluttering normal output.
+                if _is_echo_topic(topic_str):
+                    logger.debug(
+                        "skipping echo on %s (%d bytes, first 32 hex=%s) — "
+                        "outbound request received back on subscribed /get or /set topic",
+                        topic_str,
+                        len(payload_bytes),
+                        payload_bytes[:32].hex(),
+                    )
+                    continue
+
                 # Step 1: try JSON decode. A successful parse means the
                 # broker sent us a tolwi-shaped JSON reply (the D361
                 # primary path). Failure means the bytes were protobuf or
@@ -552,6 +603,23 @@ async def _repolling_loop(
 # ---------------------------------------------------------------------------
 # Helpers — payload construction and JSON-reply -> DecodedMessage conversion
 # ---------------------------------------------------------------------------
+
+
+def _is_echo_topic(topic: str) -> bool:
+    """Return True if ``topic`` is an outbound (echo) topic, not a reply.
+
+    EcoFlow's convention: replies arrive on ``…/get_reply`` and
+    ``…/set_reply``; the bare ``…/get`` and ``…/set`` topics carry
+    outbound requests (our own publishes echoed back, or commands from
+    another client on the same userId). We filter these out of the decode
+    pipeline so our own ``latestQuotas`` JSON request cannot be
+    misinterpreted as a ``JsonOfflineMarker`` by the reply decoder.
+
+    The check is a simple suffix match rather than a full-string
+    comparison because the full topic strings are built at runtime from
+    user_id / device_sn and are not known at compile time.
+    """
+    return any(topic.endswith(suffix) for suffix in _ECHO_TOPIC_SUFFIXES)
 
 
 def _build_request_payload(request_format: RequestFormat) -> bytes:
